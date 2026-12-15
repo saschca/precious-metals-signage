@@ -14,8 +14,10 @@ DAILY USE:
 1. Sign into Windows (automatic Windows login is optional)
 2. The scheduled task starts the app after 20 seconds
 3. The borderless WebView2 display opens on the selected monitor and starts playing
-4. Use the system tray icon to Open Admin, Move Display, Identify Monitors, or Quit
-5. Open http://localhost:5000/admin on this PC (or http://<PC-IP>:5000/admin from any other device on your network) to manage media and settings
+4. Use the system tray icon to Open Admin, Move Display, Show/Hide Display, Identify Monitors, or Quit
+5. Closing the display window (Alt+F4) only hides it; use Show Display in the tray to bring it back, and Quit in the tray to exit
+6. Shutting down or restarting Windows closes the app normally
+7. Open http://localhost:5000/admin on this PC (or http://<PC-IP>:5000/admin from any other device on your network) to manage media and settings
 
 ADDING NEW MEDIA:
 1. Copy .mp4, .webm, .mov, .jpg, .png, .webp, or .gif files into the /videos/ folder
@@ -23,6 +25,7 @@ ADDING NEW MEDIA:
 3. Click "Add" or "Add All" to include them in the playlist
 
 MONITOR SETUP:
+- Monitor 1 is the Windows main display; the others are numbered left to right (a TV to the right of the main display is Monitor 2)
 - Use Identify in the admin panel or system tray to flash native numbers on every screen
 - Switching monitors moves the live display window immediately without restarting
 - If the showroom TV is powered off or HDMI is reconnected, the display automatically returns to the configured monitor
@@ -30,6 +33,7 @@ MONITOR SETUP:
 TROUBLESHOOTING:
 - The admin panel and display work completely offline (all UI libraries are bundled locally)
 - If prices aren't updating, check your internet connection; cached prices stay visible with a warning icon
+- The daily change is measured against the previous trading day's settlement; after 6 pm Eastern it already counts toward the next trading day, as Yahoo does
 - Price/chart failures never stop the local media loop
 - Check signage.log for error details
 - Health check: http://localhost:5000/api/health

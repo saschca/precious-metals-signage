@@ -21,11 +21,11 @@ Running in a real showroom: a TV on the shop floor shows the signage, while a co
 A full-screen signage display for a second monitor (or TV) that loops your promo videos and image slides with a live precious metals price ticker along the bottom. Periodically inserts price chart slides between media items. Controlled from a browser-based admin panel and a Windows system tray icon.
 
 - **Native borderless display** — embedded WebView2 window (`pywebview`) with DPI-aware Win32 monitor placement, live monitor switching, and automatic HDMI-reconnect recovery (no Chrome/Edge kiosk profile drama)
-- **Windows system tray** — quick access to Open Admin, Move Display (dynamic per-monitor submenu), Show/Hide Display, Identify Monitors, and Quit
+- **Windows system tray** — quick access to Open Admin, Move Display (dynamic per-monitor submenu), Show/Hide Display, Identify Monitors, and Quit. Closing the display window (Alt+F4) only hides it; Windows shutdown and logoff are never blocked
 - **Native monitor Identify** — instant per-monitor borderless Win32 overlay cards without spawning browser windows
 - **Offline-first frontend** — Bootstrap 5, Bootstrap Icons, SortableJS, and Chart.js vendored locally with `?v=` cache-busting
 - **Media loop** — drag-and-drop playlist with videos (`.mp4`, `.webm`, `.mov`) and image slides (`.jpg`, `.png`, `.webp`, `.gif`)
-- **Live ticker & charts** — Gold, Silver, Platinum, Palladium via Yahoo Finance (`yfinance`), zero API keys, real daily change vs. previous close, and historically FX-aligned multi-currency charts (CAD, USD, EUR)
+- **Live ticker & charts** — Gold, Silver, Platinum, Palladium via Yahoo Finance (`yfinance`), zero API keys, real daily change vs. the previous settlement (including the 6 pm ET evening session), and historically FX-aligned multi-currency charts (CAD, USD, EUR)
 
 ## Features
 
@@ -37,10 +37,12 @@ A full-screen signage display for a second monitor (or TV) that loops your promo
 - Dark-theme browser admin panel (`/admin`) reachable on `localhost` and LAN
 - Fully vendored frontend dependencies (Bootstrap 5, Bootstrap Icons, SortableJS, Chart.js) with version cache-busting
 - Drag-and-drop playlist reordering, image slide duration, and bulk "Add All"
-- Real daily change vs. previous trading close, historical per-timestamp FX alignment on charts, and offline cached ticker rendering
+- Real daily change vs. the previous trading day's settlement, using Yahoo's futures session dates (the 6 pm ET evening session counts toward the next trading day)
+- Historical per-timestamp FX alignment on charts, and offline cached ticker rendering
 - SQLite in WAL mode with serialized `yfinance` access
 - Automatic recovery from stalled or unplayable media
 - Windows single-instance mutex and scheduled logon-start installer
+- Quiet `signage.log`: the 3-second monitor watcher logs a display target only when it changes
 - PyInstaller `.exe` packaging for Windows
 
 ## Tech Stack
@@ -66,6 +68,14 @@ A full-screen signage display for a second monitor (or TV) that loops your promo
 The Windows task waits 20 seconds for the desktop and displays to initialize, refuses duplicate starts, and restarts the app after a failure. Windows must log into a user account before a visible window can open.
 
 To remove automatic startup, run `windows/uninstall-startup.cmd`.
+
+## Monitors and the Display Window
+
+- **Numbering:** Monitor 1 is the Windows main display; the others follow from left to right. Use **Identify** (admin panel or tray) to flash the numbers on every screen. A TV to the right of the main display is Monitor 2.
+- **Moving:** picking another monitor in `/admin` or the tray moves the live window at once, without a restart.
+- **HDMI recovery:** if the TV is switched off or the cable is replugged, the display returns to the selected monitor within a few seconds.
+- **Closing:** Alt+F4 or closing the window only hides the display, so playback control and the admin panel keep running. Bring it back with **Show Display** in the tray or **Show / Move Display** in `/admin`. Quit the app from the tray.
+- **Shutdown:** Windows shutdown, restart, and logoff close the app normally. If another program cancels a shutdown, the signage keeps playing.
 
 ## Running from Source
 
