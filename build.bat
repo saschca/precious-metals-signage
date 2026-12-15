@@ -15,14 +15,21 @@ pyinstaller ^
     --add-data "templates;templates" ^
     --add-data "static;static" ^
     --add-data "VERSION;." ^
+    --collect-all webview ^
+    --collect-all clr_loader ^
+    --collect-all pythonnet ^
     --hidden-import=yfinance ^
     --hidden-import=apscheduler ^
     --hidden-import=apscheduler.schedulers.background ^
     --hidden-import=apscheduler.triggers.interval ^
     --hidden-import=apscheduler.executors.pool ^
     --hidden-import=apscheduler.jobstores.memory ^
-    --hidden-import=screeninfo ^
     --hidden-import=waitress ^
+    --hidden-import=webview.platforms.edgechromium ^
+    --hidden-import=webview.platforms.winforms ^
+    --hidden-import=pystray ^
+    --hidden-import=pystray._win32 ^
+    --hidden-import=PIL ^
     --name "PreciousMetalsSignage-v%VERSION%" ^
     app.py
 
@@ -43,5 +50,7 @@ if %ERRORLEVEL% EQU 0 (
 ) else (
     echo.
     echo Build FAILED. Check errors above.
+    if not defined CI pause
+    exit /b 1
 )
 if not defined CI pause

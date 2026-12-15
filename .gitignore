@@ -1,9 +1,13 @@
 # Database and runtime files
 signage.db
+signage.db-wal
+signage.db-shm
 signage.log
+signage.log.*
 config.json
 .signage.lock
 signage-browser-profile/
+webview-data/
 .env
 
 # Media files

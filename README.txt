@@ -3,38 +3,41 @@ PRECIOUS METALS DIGITAL SIGNAGE
 
 FIRST TIME SETUP:
 1. Extract the complete release folder to a permanent location
-2. Place your media files in the /videos/ folder
+2. Place your video/image files in the /videos/ folder
 3. Double-click PreciousMetalsSignage-vX.Y.Z.exe
-4. Open http://localhost:5000/admin
-5. Identify and select the showroom monitor
-6. Add media to the playlist; the display and playback start automatically
-7. Double-click windows/install-startup.cmd to start after Windows logon
+4. Click the gold coin icon in the Windows system tray (or open http://localhost:5000/admin)
+5. Use Identify to flash monitor numbers on each screen, then select the showroom monitor
+6. Add media to the playlist; the native display window and playback start automatically
+7. Double-click windows/install-startup.cmd to start automatically after Windows logon
 
 DAILY USE:
 1. Sign into Windows (automatic Windows login is optional)
 2. The scheduled task starts the app after 20 seconds
-3. The display opens on the selected monitor and starts playing
-4. Use http://localhost:5000/admin to manage videos and settings
+3. The borderless WebView2 display opens on the selected monitor and starts playing
+4. Use the system tray icon to Open Admin, Move Display, Identify Monitors, or Quit
+5. Use http://localhost:5000/admin from any browser on your network to manage media and settings
 
-ADDING NEW VIDEOS:
-1. Copy .mp4 files to the /videos/ folder
-2. They will appear in the admin panel under "Available Videos"
-3. Click "Add" to include them in the playlist
+ADDING NEW MEDIA:
+1. Copy .mp4, .webm, .mov, .jpg, .png, .webp, or .gif files into the /videos/ folder
+2. They will appear in the admin panel under the Playlist selector
+3. Click "Add" or "Add All" to include them in the playlist
 
 MONITOR SETUP:
-- Use Identify in the admin panel, select the showroom monitor, and save
-- The signage browser uses a separate profile from normal office Chrome
+- Use Identify in the admin panel or system tray to flash native numbers on every screen
+- Switching monitors moves the live display window immediately without restarting
+- If the showroom TV is powered off or HDMI is reconnected, the display automatically returns to the configured monitor
 
 TROUBLESHOOTING:
-- If prices aren't updating, check your internet connection
-- Price/chart failures do not stop the local media loop
-- If display is on the wrong monitor, use Identify and save the correct monitor
+- The admin panel and display work completely offline (all UI libraries are bundled locally)
+- If prices aren't updating, check your internet connection; cached prices stay visible with a warning icon
+- Price/chart failures never stop the local media loop
 - Check signage.log for error details
 - Health check: http://localhost:5000/api/health
 
 FILES:
 - PreciousMetalsSignage-vX.Y.Z.exe   The application
-- signage.db                  Database (auto-created on first run)
-- signage.log                 Log file (auto-created on first run)
-- videos/                     Place media files here
-- windows/                    Automatic startup installer/remover
+- signage.db                         Database (auto-created on first run, WAL mode)
+- signage.log                        Log file (auto-created on first run)
+- webview-data/                      WebView2 local storage (auto-created on first run)
+- videos/                            Place media files here
+- windows/                           Automatic startup installer/remover

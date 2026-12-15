@@ -1,4 +1,4 @@
-// Display page — video loop + chart slides
+// Display page — video/image loop + chart slides
 (function () {
     "use strict";
 
@@ -11,10 +11,12 @@
 
     let playlist = [];
     let currentIndex = -1;
+    let currentFilename = null;
     let videoCounter = 0;
     let consecutiveErrors = 0;
     let imageTimer = null;
     let recoveryTimer = null;
+    let playRetryTimer = null;
     let imageDuration = 10;
     let mediaMuted = true;
     let lastVideoTime = -1;
@@ -48,11 +50,41 @@
     let chartDuration = 15;
     let displayCurrency = "CAD";
 
+    // ---- Media teardown helper --------------------------------------------
+    function clearPlaybackTimers() {
+        if (imageTimer) { clearTimeout(imageTimer); imageTimer = null; }
+        if (recoveryTimer) { clearTimeout(recoveryTimer); recoveryTimer = null; }
+        if (playRetryTimer) { clearTimeout(playRetryTimer); playRetryTimer = null; }
+        if (chartDismissTimer) { clearTimeout(chartDismissTimer); chartDismissTimer = null; }
+    }
+
+    function destroyChart() {
+        if (chartInstance) {
+            try { chartInstance.destroy(); } catch (e) {}
+            chartInstance = null;
+        }
+    }
+
+    function stopAllMedia() {
+        clearPlaybackTimers();
+        player.pause();
+        player.removeAttribute("src");
+        player.style.display = "none";
+        imagePlayer.style.display = "none";
+        imagePlayer.removeAttribute("src");
+        chartOverlay.style.display = "none";
+        showingChart = false;
+        chartRequestToken++;
+        destroyChart();
+        currentFilename = null;
+    }
+
     // ---- Settings sync ----------------------------------------------------
     function fetchChartSettings() {
         fetch("/api/settings")
             .then(r => r.json())
             .then(s => {
+                if (!s || typeof s !== "object") return;
                 chartFrequency = parseInt(s.chart_frequency, 10) || 3;
                 chartDuration = parseInt(s.chart_duration, 10) || 15;
                 imageDuration = parseInt(s.image_duration, 10) || 10;
@@ -72,7 +104,7 @@
                 var newQueue = [];
                 METAL_ORDER.forEach(function (sym) {
                     var periods = metals[sym];
-                    if (!periods) return;
+                    if (!Array.isArray(periods)) return;
                     var info = METAL_INFO[sym];
                     periods.forEach(function (p) {
                         var label = PERIOD_LABELS[p];
@@ -102,7 +134,9 @@
         fetch("/api/playlist")
             .then(r => r.json())
             .then(items => {
-                // Filter to enabled videos that still exist on disk
+                if (!Array.isArray(items)) return;
+
+                // Filter to enabled media that still exist on disk
                 const playable = items.filter(v => v.enabled && v.exists !== false);
                 const missing = items.filter(v => v.enabled && v.exists === false);
 
@@ -111,12 +145,11 @@
                     "| Missing files:", missing.length,
                     "| Server state:", serverState);
                 if (missing.length > 0) {
-                    console.warn("[Playlist] Missing video files:",
+                    console.warn("[Playlist] Missing media files:",
                         missing.map(v => v.filename));
                 }
 
                 if (playable.length === 0 && playlist.length === 0) {
-                    // Never had videos — keep showing splash
                     if (items.length > 0 && missing.length > 0) {
                         showSplash("Video files missing",
                             missing.length + " playlist item(s) not found in /videos/");
@@ -127,9 +160,8 @@
                 if (playable.length === 0) {
                     playlist = [];
                     currentIndex = -1;
-                    player.pause();
-                    player.removeAttribute("src");
-                    player.style.display = "none";
+                    stopAllMedia();
+                    reportVideo(null);
                     if (missing.length > 0) {
                         showSplash("Video files missing",
                             missing.length + " playlist item(s) not found in /videos/");
@@ -144,31 +176,22 @@
 
                 playlist = playable;
 
-                // Only auto-start on a confirmed "playing" state. The old
-                // `!== "stopped"` test also matched the initial "unknown" and
-                // "paused" states, so a display could briefly start a video
-                // that the very next status poll then tore straight back down.
                 if (currentIndex === -1 && serverState === "playing") {
                     console.log("[Playlist] Starting playback at index 0");
                     currentIndex = 0;
                     playCurrentVideo();
                 } else if (currentIndex === -1) {
-                    // Only tell the operator to press Play when pressing Play
-                    // is actually what is needed. Saying it while the server
-                    // already reports "playing" sends them after a button that
-                    // cannot change anything.
                     console.log("[Playlist] Loaded, waiting for state:", serverState);
                     if (serverState === "stopped") {
-                        showSplash("Ready", playlist.length + " video(s) — press Play in admin");
+                        showSplash("Ready", playlist.length + " item(s) — press Play in admin");
                     } else {
-                        showSplash("Starting…", playlist.length + " video(s) loaded");
+                        showSplash("Starting…", playlist.length + " item(s) loaded");
                     }
                 } else if (oldNames !== newNames) {
                     console.log("[Playlist] Playlist changed, re-syncing index");
-                    const currentFile = player.getAttribute("src")
-                        ? decodeURIComponent(player.getAttribute("src").split("/").pop())
-                        : null;
-                    const idx = playlist.findIndex(v => v.filename === currentFile);
+                    const idx = currentFilename
+                        ? playlist.findIndex(v => v.filename === currentFilename)
+                        : -1;
                     if (idx !== -1) {
                         currentIndex = idx;
                     } else {
@@ -183,7 +206,7 @@
 
     // ---- Admin control state ------------------------------------------------
     let serverState = "unknown";  // last known state from /api/status
-    let lastSkipCounter = 0;
+    let lastSkipCounter = null;   // synced on first poll so fresh displays do not spuriously skip
     let showingChart = false;
 
     function reportVideo(filename) {
@@ -198,28 +221,32 @@
         fetch("/api/status")
             .then(r => r.json())
             .then(s => {
-                // Handle skip
-                if (s.skip_counter > lastSkipCounter) {
-                    lastSkipCounter = s.skip_counter;
+                if (!s || typeof s !== "object") return;
+
+                const incomingSkip = typeof s.skip_counter === "number" ? s.skip_counter : 0;
+                const prevState = serverState;
+
+                // First poll: synchronize skip_counter without firing a spurious skip
+                if (lastSkipCounter === null) {
+                    lastSkipCounter = incomingSkip;
+                } else if (incomingSkip < lastSkipCounter) {
+                    // Server restarted and counter reset to 0
+                    lastSkipCounter = incomingSkip;
+                } else if (incomingSkip > lastSkipCounter) {
+                    lastSkipCounter = incomingSkip;
                     serverState = s.state;
-                    console.log("[Status] Skip detected, counter:", s.skip_counter);
+                    console.log("[Status] Skip detected, counter:", incomingSkip);
                     if (showingChart) {
                         resumeAfterChart();
-                    } else {
+                    } else if (playlist.length > 0) {
                         advanceToNext();
+                    } else {
+                        fetchPlaylist();
                     }
                     return;
                 }
 
-                // Handle state transitions.
-                //
-                // The new state is committed BEFORE the branches run. The
-                // handlers below call playCurrentVideo()/startVideoPlayback(),
-                // which refuse to start while serverState is "stopped" or
-                // "paused". Committing afterwards left the old state in place
-                // during the call, so the play command was swallowed and the
-                // display sat on the splash until the next playlist poll.
-                const prevState = serverState;
+                // Commit the new state BEFORE transition handlers run.
                 serverState = s.state;
 
                 if (s.state !== prevState) {
@@ -228,21 +255,9 @@
                 }
 
                 if (s.state === "stopped" && prevState !== "stopped") {
-                    player.pause();
-                    player.removeAttribute("src");
-                    player.style.display = "none";
-                    imagePlayer.style.display = "none";
-                    imagePlayer.removeAttribute("src");
-                    if (imageTimer) { clearTimeout(imageTimer); imageTimer = null; }
-                    chartOverlay.style.display = "none";
-                    showingChart = false;
-                    chartRequestToken++;
-                    if (chartDismissTimer) {
-                        clearTimeout(chartDismissTimer);
-                        chartDismissTimer = null;
-                    }
+                    stopAllMedia();
                     if (playlist.length > 0) {
-                        showSplash("Ready", playlist.length + " video(s) — press Play in admin");
+                        showSplash("Ready", playlist.length + " item(s) — press Play in admin");
                     } else {
                         showSplash("No videos loaded", "Add videos via the admin panel");
                     }
@@ -250,16 +265,11 @@
                     reportVideo(null);
                 } else if (s.state === "playing" && prevState !== "playing" &&
                            prevState !== "paused") {
-                    // Covers "stopped" and the initial "unknown" state, so a
-                    // display opened while playback is already running starts
-                    // on its own instead of waiting for a state change that
-                    // never comes.
                     if (playlist.length > 0) {
                         console.log("[Status] Starting playback from", prevState, "state");
                         if (currentIndex === -1) currentIndex = 0;
                         playCurrentVideo();
                     } else {
-                        // Don't wait up to 30s for the next scheduled poll.
                         console.warn("[Status] Play requested but playlist is empty — refetching");
                         fetchPlaylist();
                     }
@@ -268,14 +278,20 @@
                         if (!chartDismissTimer) {
                             chartDismissTimer = setTimeout(resumeAfterChart, chartDuration * 1000);
                         }
+                    } else if (imagePlayer.style.display === "block") {
+                        if (imageTimer) { clearTimeout(imageTimer); imageTimer = null; }
+                        imageTimer = setTimeout(advanceToNext, imageDuration * 1000);
+                    } else if (player.style.display === "block" && player.getAttribute("src")) {
+                        startVideoPlayback(0);
+                    } else if (playlist.length > 0) {
+                        if (currentIndex === -1) currentIndex = 0;
+                        playCurrentVideo();
                     } else {
-                        if (imagePlayer.style.display === "block") {
-                            imageTimer = setTimeout(advanceToNext, imageDuration * 1000);
-                        } else {
-                            startVideoPlayback(0);
-                        }
+                        fetchPlaylist();
                     }
                 } else if (s.state === "paused" && prevState !== "paused") {
+                    if (recoveryTimer) { clearTimeout(recoveryTimer); recoveryTimer = null; }
+                    if (playRetryTimer) { clearTimeout(playRetryTimer); playRetryTimer = null; }
                     if (showingChart) {
                         if (chartDismissTimer) {
                             clearTimeout(chartDismissTimer);
@@ -296,6 +312,7 @@
     function playCurrentVideo() {
         if (imageTimer) { clearTimeout(imageTimer); imageTimer = null; }
         if (recoveryTimer) { clearTimeout(recoveryTimer); recoveryTimer = null; }
+        if (playRetryTimer) { clearTimeout(playRetryTimer); playRetryTimer = null; }
 
         if (playlist.length === 0) {
             console.warn("[Player] No items in playlist");
@@ -306,7 +323,6 @@
             return;
         }
 
-        // Clamp index just in case
         if (currentIndex < 0 || currentIndex >= playlist.length) {
             console.warn("[Player] Index out of bounds:", currentIndex, "- resetting to 0");
             currentIndex = 0;
@@ -320,6 +336,7 @@
         var filename = item.filename;
         var isImage = item.type === "image";
         var src = "/videos/" + encodeURIComponent(filename);
+        currentFilename = filename;
 
         console.log("[Player]", isImage ? "Showing image:" : "Playing:", filename,
             "(" + (currentIndex + 1) + "/" + playlist.length + ")");
@@ -346,13 +363,17 @@
     }
 
     function startVideoPlayback(attempt) {
+        if (playRetryTimer) { clearTimeout(playRetryTimer); playRetryTimer = null; }
         if (serverState === "stopped" || serverState === "paused") return;
         player.play().then(() => {
             lastProgressAt = Date.now();
         }).catch(err => {
             console.warn("[Player] Play rejected:", err && err.name ? err.name : err);
             if (attempt < 1) {
-                setTimeout(function () { startVideoPlayback(attempt + 1); }, 750);
+                playRetryTimer = setTimeout(function () {
+                    playRetryTimer = null;
+                    startVideoPlayback(attempt + 1);
+                }, 750);
             } else {
                 recoverFromMediaFailure("browser rejected playback");
             }
@@ -366,6 +387,7 @@
         consecutiveErrors++;
         console.error("[Player] Recovering from", reason,
             "| Consecutive failures:", consecutiveErrors + "/" + playlist.length);
+        if (playRetryTimer) { clearTimeout(playRetryTimer); playRetryTimer = null; }
         player.pause();
         player.removeAttribute("src");
         player.load();
@@ -382,7 +404,7 @@
 
         recoveryTimer = setTimeout(function () {
             recoveryTimer = null;
-            if (serverState === "stopped" || playlist.length === 0) return;
+            if (serverState !== "playing" || playlist.length === 0) return;
             currentIndex = (currentIndex + 1) % playlist.length;
             playCurrentVideo();
         }, delay);
@@ -394,7 +416,6 @@
 
         videoCounter++;
 
-        // Check if it's time for a chart slide
         if (chartQueue.length > 0 && chartFrequency > 0 && videoCounter % chartFrequency === 0) {
             showChartSlide();
             return;
@@ -406,9 +427,12 @@
 
     // ---- Chart slides -----------------------------------------------------
     function showChartSlide() {
-        if (chartQueue.length === 0) { advanceToNext(); return; }
+        if (chartQueue.length === 0) {
+            currentIndex = (currentIndex + 1) % playlist.length;
+            playCurrentVideo();
+            return;
+        }
 
-        // Charts are optional. Never interrupt local media if the CDN is down.
         if (typeof Chart === "undefined") {
             console.warn("[Charts] Chart.js unavailable, skipping slide");
             currentIndex = (currentIndex + 1) % playlist.length;
@@ -421,10 +445,12 @@
         showingChart = true;
         const requestToken = ++chartRequestToken;
 
+        destroyChart();
+        if (playRetryTimer) { clearTimeout(playRetryTimer); playRetryTimer = null; }
+        if (imageTimer) { clearTimeout(imageTimer); imageTimer = null; }
         player.pause();
         player.style.display = "none";
         imagePlayer.style.display = "none";
-        if (imageTimer) { clearTimeout(imageTimer); imageTimer = null; }
         reportVideo("Chart: " + entry.name + " " + entry.periodLabel);
 
         chartTitle.textContent = entry.name.toUpperCase() + " \u2014 " + entry.periodLabel + " Price (" + displayCurrency + ")";
@@ -441,7 +467,9 @@
                 return;
             }
             try {
-                renderChart(data, entry);
+                if (!renderChart(data, entry)) {
+                    resumeAfterChart();
+                }
             } catch (err) {
                 console.error("[Charts] Render failed:", err);
                 resumeAfterChart();
@@ -457,10 +485,7 @@
             clearTimeout(chartDismissTimer);
             chartDismissTimer = null;
         }
-        if (chartInstance) {
-            chartInstance.destroy();
-            chartInstance = null;
-        }
+        destroyChart();
         chartOverlay.style.display = "none";
         if (playlist.length === 0 || serverState !== "playing") return;
         currentIndex = (currentIndex + 1) % playlist.length;
@@ -486,7 +511,7 @@
                 return r.json();
             })
             .then(data => {
-                if (data.error) {
+                if (!data || data.error) {
                     cb(null);
                     return;
                 }
@@ -501,17 +526,29 @@
     }
 
     function renderChart(data, metal) {
-        if (chartInstance) {
-            chartInstance.destroy();
-            chartInstance = null;
+        destroyChart();
+
+        // Pick the right price array for the selected currency, falling back cleanly
+        // when EUR FX was unavailable (never rendering a flat 0.00 line).
+        var actualCurrency = displayCurrency;
+        var pricesKey = "prices_" + displayCurrency.toLowerCase();
+        var prices = Array.isArray(data[pricesKey]) && data[pricesKey].length > 0 ? data[pricesKey] : null;
+        if (!prices) {
+            if (Array.isArray(data.prices_cad) && data.prices_cad.length > 0) {
+                prices = data.prices_cad;
+                actualCurrency = "CAD";
+            } else if (Array.isArray(data.prices_usd) && data.prices_usd.length > 0) {
+                prices = data.prices_usd;
+                actualCurrency = "USD";
+            }
+        }
+        if (!prices || !Array.isArray(data.labels) || data.labels.length === 0) {
+            return false;
         }
 
-        // Pick the right price array for the selected currency
-        var pricesKey = "prices_" + displayCurrency.toLowerCase();
-        var prices = data[pricesKey] || data.prices_cad || data.prices_usd || [];
-        var currSym = displayCurrency === "EUR" ? "\u20AC" : "$";
+        chartTitle.textContent = metal.name.toUpperCase() + " \u2014 " + metal.periodLabel + " Price (" + actualCurrency + ")";
+        var currSym = actualCurrency === "EUR" ? "\u20AC" : "$";
 
-        // Thin the labels — show ~12 evenly spaced labels on the x-axis
         const totalPoints = data.labels.length;
         const labelStep = Math.max(1, Math.floor(totalPoints / 12));
         const thinLabels = data.labels.map(
@@ -524,7 +561,7 @@
             data: {
                 labels: thinLabels,
                 datasets: [{
-                    label: metal.name + " (" + displayCurrency + ")",
+                    label: metal.name + " (" + actualCurrency + ")",
                     data: prices,
                     borderColor: metal.color,
                     backgroundColor: metal.color + "18",
@@ -560,9 +597,15 @@
                 },
             },
         });
+        return true;
     }
 
     // ---- Events -----------------------------------------------------------
+    player.addEventListener("playing", function () {
+        consecutiveErrors = 0;
+        lastProgressAt = Date.now();
+    });
+
     player.addEventListener("ended", function () {
         console.log("[Player] Video ended, advancing");
         consecutiveErrors = 0;
@@ -599,8 +642,7 @@
         consecutiveErrors = 0;
     });
 
-    // Some decoder/network failures fire neither ended nor error. Detect a
-    // video whose clock has stopped and move on without human intervention.
+    // Stall watchdog: recover if video clock stops progressing for 15s.
     setInterval(function () {
         if (serverState !== "playing" || showingChart ||
                 player.style.display !== "block" || player.ended) return;
@@ -613,17 +655,11 @@
         }
     }, 5000);
 
-    // A splash screen while the server reports "playing" is a dead end: it
-    // tells the operator to press Play, but the server already thinks it is
-    // playing, so no state transition will ever arrive to start the rotation.
-    // Whatever caused it — a missed transition, a failed first start, a stale
-    // cached script — recover instead of waiting for someone to notice.
+    // Splash deadlock watchdog: start playback if splash is up during "playing".
     setInterval(function () {
         if (serverState !== "playing" || showingChart) return;
         if (playlist.length === 0) return;
         if (recoveryTimer) return;
-        // The splash is only ever visible when nothing is being shown, so this
-        // cannot fire over a video that is merely buffering.
         if (splash.style.display === "none") return;
 
         console.warn("[Watchdog] Server is playing but the splash is up — starting playback");
@@ -657,18 +693,56 @@
         EUR: { priceKey: "price_eur", changeKey: "change_eur",    sym: "\u20AC" },
     };
 
+    function escHtml(s) {
+        return String(s == null ? "" : s)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+    }
+
+    // Safari-safe UTC timestamp parser supporting both ISO-8601 ('T...Z')
+    // and legacy SQLite space-separated ('YYYY-MM-DD HH:MM:SS') strings.
+    function parseUtcTimestamp(raw) {
+        if (!raw || typeof raw !== "string") return null;
+        var s = raw.trim().replace(" ", "T");
+        if (!/[zZ]$/.test(s) && !/[+-]\d{2}:?\d{2}$/.test(s)) {
+            s += "Z";
+        }
+        var d = new Date(s);
+        return isNaN(d.getTime()) ? null : d;
+    }
+
+    function getLatestFetchedAt(prices) {
+        var bestRaw = null;
+        var bestEpoch = -Infinity;
+        for (var i = 0; i < prices.length; i++) {
+            var raw = prices[i] && prices[i].fetched_at;
+            var d = parseUtcTimestamp(raw);
+            if (d && d.getTime() > bestEpoch) {
+                bestEpoch = d.getTime();
+                bestRaw = raw;
+            }
+        }
+        return bestRaw;
+    }
+
     // ---- Format helpers ---------------------------------------------------
     function fmtPrice(n) {
+        if (n == null || !isFinite(Number(n))) return "\u2014";
+        var num = Number(n);
         var s = (CURR_MAP[currency] || CURR_MAP.CAD).sym;
-        return s + Number(n).toLocaleString("en-CA", {
+        return (num < 0 ? "-" : "") + s + Math.abs(num).toLocaleString("en-CA", {
             minimumFractionDigits: 2,
             maximumFractionDigits: 2,
         });
     }
 
     function fmtChange(n) {
+        if (n == null || !isFinite(Number(n))) return "\u2014";
         var s = (CURR_MAP[currency] || CURR_MAP.CAD).sym;
-        const abs = Math.abs(n);
+        var abs = Math.abs(Number(n));
         return s + abs.toLocaleString("en-CA", {
             minimumFractionDigits: 2,
             maximumFractionDigits: 2,
@@ -676,20 +750,22 @@
     }
 
     function fmtPct(n) {
-        return Math.abs(n).toFixed(2) + "%";
+        if (n == null || !isFinite(Number(n))) return "0.00%";
+        return Math.abs(Number(n)).toFixed(2) + "%";
     }
 
     function fmtTime(iso) {
+        var d = parseUtcTimestamp(iso);
+        if (!d) return "--:--";
         try {
-            const d = new Date(iso + "Z");
             return d.toLocaleTimeString("en-CA", { hour: "2-digit", minute: "2-digit", hour12: false });
-        } catch {
+        } catch (e) {
             return "--:--";
         }
     }
 
     // ---- Rendering --------------------------------------------------------
-    function renderPrices(prices, fetchedAt) {
+    function renderPrices(prices, fetchedAt, isStale) {
         if (!prices || prices.length === 0) {
             tickerContent.innerHTML = '<span class="ticker-loading">Prices loading\u2026</span>';
             tickerUpdated.textContent = "";
@@ -700,23 +776,30 @@
 
         const items = prices.map((p, i) => {
             const price = p[cc.priceKey];
-            const change = p[cc.changeKey] || 0;
-            const pos = change >= 0;
-            const cls = pos ? "change-pos" : "change-neg";
-            const arrow = pos ? "\u25B2" : "\u25BC";
-            const sign = pos ? "+" : "-";
+            const hasPrice = price != null && isFinite(Number(price)) && Number(price) > 0;
+            const change = hasPrice && p[cc.changeKey] != null ? Number(p[cc.changeKey]) : null;
+            const pct = hasPrice && p.change_percent != null ? Number(p.change_percent) : null;
 
             const sep = i < prices.length - 1
                 ? '<span class="ticker-sep">|</span>'
                 : '';
 
-            return '<span class="ticker-item">'
-                + '<span class="metal-name">' + p.name + '</span> '
-                + '<span class="metal-price">' + fmtPrice(price) + '</span> '
-                + '<span class="metal-change ' + cls + '">'
+            let changeHtml = '';
+            if (hasPrice && change !== null) {
+                const pos = change >= 0;
+                const cls = pos ? "change-pos" : "change-neg";
+                const arrow = pos ? "\u25B2" : "\u25BC";
+                const sign = pos ? "+" : "-";
+                changeHtml = ' <span class="metal-change ' + cls + '">'
                     + arrow + fmtChange(change)
-                    + ' (' + sign + fmtPct(p.change_percent) + ')'
-                + '</span>'
+                    + ' (' + sign + fmtPct(pct) + ')'
+                    + '</span>';
+            }
+
+            return '<span class="ticker-item">'
+                + '<span class="metal-name">' + escHtml(p.name) + '</span> '
+                + '<span class="metal-price">' + (hasPrice ? fmtPrice(price) : "\u2014") + '</span>'
+                + changeHtml
                 + '</span>'
                 + sep;
         }).join("");
@@ -732,12 +815,11 @@
             });
         }
 
-        tickerUpdated.textContent = "Last updated: " + fmtTime(fetchedAt);
+        var prefix = isStale ? "\u26A0 Last updated: " : "Last updated: ";
+        tickerUpdated.textContent = prefix + fmtTime(fetchedAt);
         fitTicker();
     }
 
-    // Static mode: shrink the text until every metal fits next to the
-    // "Last updated" label (4 metals at 28px overflow a 1920px screen).
     function fitTicker() {
         tickerContent.style.fontSize = "";
         if (tickerMode !== "static" || !tickerContent.clientWidth) return;
@@ -753,14 +835,13 @@
         fetch("/api/prices")
             .then(r => r.json())
             .then(data => {
-                const prices = data.prices || [];
-                const fetchedAt = prices.length > 0 ? prices[0].fetched_at : null;
+                if (!data || typeof data !== "object") return;
+                const prices = Array.isArray(data.prices) ? data.prices : [];
+                const fetchedAt = getLatestFetchedAt(prices);
+                const isStale = (data.failures || 0) >= 3;
 
-                if (data.failures >= 3 && prices.length > 0) {
-                    tickerUpdated.textContent = "\u26A0 Last updated: " + fmtTime(fetchedAt);
-                } else {
-                    renderPrices(prices, fetchedAt);
-                }
+                // Always render cached prices when present, even while offline.
+                renderPrices(prices, fetchedAt, isStale);
             })
             .catch(() => {});
     }
@@ -770,6 +851,7 @@
         fetch("/api/settings")
             .then(r => r.json())
             .then(settings => {
+                if (!settings || typeof settings !== "object") return;
                 const newMode = settings.ticker_mode === "marquee" ? "marquee" : "static";
                 if (newMode !== tickerMode) {
                     tickerMode = newMode;
@@ -779,7 +861,7 @@
                 var newCurrency = settings.currency || "CAD";
                 if (newCurrency !== currency) {
                     currency = newCurrency;
-                    fetchPrices(); // re-render with new currency
+                    fetchPrices();
                 }
 
                 if (settings.ticker_enabled === "false") {
@@ -797,6 +879,13 @@
         ticker.classList.add("mode-" + tickerMode);
         fitTicker();
     }
+
+    // Expose pure helpers for unit testing without changing runtime behavior.
+    window.__tickerHelpers = {
+        parseUtcTimestamp: parseUtcTimestamp,
+        fmtTime: fmtTime,
+        getLatestFetchedAt: getLatestFetchedAt,
+    };
 
     // ---- Init & polling ---------------------------------------------------
     applyMode();

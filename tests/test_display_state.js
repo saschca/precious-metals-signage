@@ -1,9 +1,4 @@
-// Regression tests for the display page's playback state machine.
-//
-// Guards the v1.4.1 bug: pollStatus() committed the new server state *after*
-// running its transition handlers, so playCurrentVideo() / startVideoPlayback()
-// saw the stale "stopped" or "paused" value and refused to start. Pressing Play
-// in the admin panel left the display sitting on the splash screen.
+// Regression tests for the display page's playback state machine and price ticker.
 //
 // display.js is a browser IIFE, so it runs here against a hand-rolled DOM stub
 // with deterministic timers and a scripted fetch. No jsdom dependency.
@@ -24,6 +19,7 @@ const ELEMENT_IDS = [
 ];
 
 function makeElement(id) {
+    const listeners = {};
     return {
         id,
         style: {},
@@ -35,6 +31,9 @@ function makeElement(id) {
         loadCalls: 0,
         pauseCalls: 0,
         textContent: "",
+        innerHTML: "",
+        clientWidth: 0,
+        scrollWidth: 0,
         classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
         play() { this.playCalls++; return Promise.resolve(); },
         load() { this.loadCalls++; },
@@ -42,53 +41,79 @@ function makeElement(id) {
         setAttribute(k, v) { this.attributes[k] = v; },
         getAttribute(k) { return k === "src" ? (this.src || null) : (this.attributes[k] || null); },
         removeAttribute(k) { if (k === "src") delete this.src; delete this.attributes[k]; },
-        addEventListener() {},
+        addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+        dispatch(ev) { (listeners[ev] || []).forEach(fn => fn()); },
         querySelector() { return { textContent: "" }; },
         appendChild() {},
+        getContext() { return {}; },
     };
 }
 
-// Builds a sandbox whose /api/status response can be swapped between polls.
 function createHarness(options) {
     const elements = {};
     ELEMENT_IDS.forEach(id => { elements[id] = makeElement(id); });
 
+    let nextTimerId = 1;
+    const timeouts = new Map();
     const state = {
         status: options.initialStatus,
         playlist: options.playlist,
         settings: options.settings || {},
+        prices: options.prices || { prices: [], failures: 0 },
+        chartData: options.chartData || null,
         timers: [],
+        reports: [],
+        chartConfigs: [],
     };
 
-    // Deferred promise queue so tests control resolution order explicitly.
     const pending = [];
     function respond(body) {
         return new Promise(resolve => {
-            pending.push(() => resolve({ json: () => Promise.resolve(body) }));
+            pending.push(() => resolve({ ok: true, json: () => Promise.resolve(body) }));
         });
     }
 
     const sandbox = {
         console: { log() {}, warn() {}, error() {} },
-        setTimeout: () => 0,
-        clearTimeout: () => {},
+        setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            timeouts.set(id, { fn, ms });
+            return id;
+        },
+        clearTimeout: id => { timeouts.delete(id); },
         setInterval: (fn, ms) => { state.timers.push({ fn, ms }); return state.timers.length; },
         clearInterval: () => {},
+        requestAnimationFrame: fn => fn(),
+        AbortController: class { constructor() { this.signal = {}; } abort() {} },
+        getComputedStyle: () => ({ fontSize: "28px" }),
+        Chart: options.enableChart ? function (_ctx, cfg) {
+            state.chartConfigs.push(cfg);
+            return { destroy() {} };
+        } : undefined,
         Date,
         Math,
         Number,
         JSON,
+        encodeURIComponent,
+        decodeURIComponent,
+        isFinite,
+        isNaN,
         document: {
             getElementById: id => elements[id] || null,
             addEventListener() {},
             removeEventListener() {},
         },
         addEventListener() {},
-        fetch(url) {
+        fetch(url, init) {
             if (url.startsWith("/api/status")) return respond(state.status);
             if (url.startsWith("/api/playlist")) return respond(state.playlist);
             if (url.startsWith("/api/settings")) return respond(state.settings);
-            if (url.startsWith("/api/prices")) return respond({ status: "ok", prices: [] });
+            if (url.startsWith("/api/prices")) return respond(state.prices);
+            if (url.startsWith("/api/chart-data/")) return respond(state.chartData || { error: "none" });
+            if (url.startsWith("/api/control/report")) {
+                state.reports.push(JSON.parse(init.body));
+                return respond({ ok: true });
+            }
             return respond({});
         },
     };
@@ -98,7 +123,6 @@ function createHarness(options) {
     vm.createContext(sandbox);
     vm.runInContext(SOURCE, sandbox);
 
-    // Flush every queued fetch plus the promise callbacks it unblocks.
     async function flush() {
         for (let i = 0; i < 40; i++) {
             const batch = pending.splice(0, pending.length);
@@ -116,12 +140,17 @@ function createHarness(options) {
         timer.fn();
     }
 
-    // Fire every 5s watchdog tick (stall detection and splash recovery).
+    function fetchPlaylistAgain() {
+        const timer = state.timers.find(t => t.ms === 30000);
+        assert.ok(timer, "expected a 30s playlist poll interval to be registered");
+        timer.fn();
+    }
+
     function tickWatchdogs() {
         state.timers.filter(t => t.ms === 5000).forEach(t => t.fn());
     }
 
-    return { elements, state, flush, pollStatusAgain, tickWatchdogs };
+    return { elements, state, timeouts, sandbox, flush, pollStatusAgain, fetchPlaylistAgain, tickWatchdogs };
 }
 
 const PLAYLIST = [
@@ -136,31 +165,24 @@ async function testPlayAfterStopIsHonoured() {
     });
     await h.flush();
 
-    assert.strictEqual(h.elements.player.playCalls, 0,
-        "must not play while the server reports stopped");
+    assert.strictEqual(h.elements.player.playCalls, 0);
 
-    // Operator presses Play in the admin panel.
     h.state.status = { state: "playing", skip_counter: 0 };
     h.pollStatusAgain();
     await h.flush();
 
-    assert.ok(h.elements.player.playCalls > 0,
-        "pressing Play must start the video on the already-open display");
-    assert.strictEqual(h.elements.splash.style.display, "none",
-        "splash must be hidden once playback starts");
+    assert.ok(h.elements.player.playCalls > 0);
+    assert.strictEqual(h.elements.splash.style.display, "none");
 }
 
 async function testDisplayOpenedWhileAlreadyPlaying() {
-    // The kiosk window opens after playback is already running: there is no
-    // state *change* to react to, so the page must start from "unknown".
     const h = createHarness({
         initialStatus: { state: "playing", skip_counter: 0 },
         playlist: PLAYLIST,
     });
     await h.flush();
 
-    assert.ok(h.elements.player.playCalls > 0,
-        "a display opened during playback must start on its own");
+    assert.ok(h.elements.player.playCalls > 0);
 }
 
 async function testResumeFromPause() {
@@ -179,8 +201,7 @@ async function testResumeFromPause() {
     h.pollStatusAgain();
     await h.flush();
 
-    assert.ok(h.elements.player.playCalls > afterPause,
-        "resuming from paused must call play() again");
+    assert.ok(h.elements.player.playCalls > afterPause);
 }
 
 async function testStoppedStaysStopped() {
@@ -194,32 +215,23 @@ async function testStoppedStaysStopped() {
     h.pollStatusAgain();
     await h.flush();
 
-    assert.ok(h.elements.player.pauseCalls > 0, "stop must pause the player");
-    assert.strictEqual(h.elements.splash.style.display, "flex",
-        "stop must show the splash screen");
+    assert.ok(h.elements.player.pauseCalls > 0);
+    assert.strictEqual(h.elements.splash.style.display, "flex");
 }
 
-// The exact state seen on site: server reports "playing", the display sits on
-// a splash telling the operator to press Play. No transition will ever arrive,
-// so the watchdog has to break the deadlock on its own.
 async function testWatchdogRescuesSplashWhilePlaying() {
     const h = createHarness({
         initialStatus: { state: "stopped", skip_counter: 0 },
         playlist: PLAYLIST,
     });
     await h.flush();
-    assert.strictEqual(h.elements.splash.style.display, "flex", "expected the splash");
+    assert.strictEqual(h.elements.splash.style.display, "flex");
 
-    // Server flips to playing, but the display misses the transition entirely
-    // (simulated here by never polling status again).
     h.state.status = { state: "playing", skip_counter: 0 };
     h.tickWatchdogs();
     await h.flush();
-    assert.strictEqual(h.elements.player.playCalls, 0,
-        "watchdog must not fire while the display still believes it is stopped");
+    assert.strictEqual(h.elements.player.playCalls, 0);
 
-    // One status poll lands, so serverState is "playing" — but suppose the
-    // start attempt did not take. The splash is still up.
     h.pollStatusAgain();
     await h.flush();
     h.elements.splash.style.display = "flex";
@@ -228,8 +240,7 @@ async function testWatchdogRescuesSplashWhilePlaying() {
     h.tickWatchdogs();
     await h.flush();
 
-    assert.ok(h.elements.player.playCalls > before,
-        "watchdog must start playback when the splash is up during 'playing'");
+    assert.ok(h.elements.player.playCalls > before);
 }
 
 async function testWatchdogLeavesAStoppedDisplayAlone() {
@@ -243,8 +254,139 @@ async function testWatchdogLeavesAStoppedDisplayAlone() {
     h.tickWatchdogs();
     await h.flush();
 
-    assert.strictEqual(h.elements.player.playCalls, 0,
-        "a deliberately stopped display must stay stopped");
+    assert.strictEqual(h.elements.player.playCalls, 0);
+}
+
+async function testOfflineCachedTickerStillRendersPricesWithWarning() {
+    const h = createHarness({
+        initialStatus: { state: "stopped", skip_counter: 0 },
+        playlist: [],
+        prices: {
+            failures: 5,
+            prices: [
+                { metal: "GC=F", name: "Gold", price_cad: 3650.5, change_dollar: 25.0, change_percent: 0.69, fetched_at: "2026-12-15 06:00:00" },
+                { metal: "SI=F", name: "Silver", price_cad: 42.1, change_dollar: -0.5, change_percent: -1.17, fetched_at: "2026-12-15T06:05:00Z" },
+            ],
+        },
+    });
+    await h.flush();
+
+    assert.ok(h.elements["ticker-content"].innerHTML.includes("Gold"),
+        "cached prices must render even when failures >= 3");
+    assert.ok(h.elements["ticker-content"].innerHTML.includes("3,650.50"));
+    assert.ok(h.elements["ticker-updated"].textContent.startsWith("\u26A0 Last updated:"),
+        "stale warning prefix must be shown");
+    assert.ok(!h.elements["ticker-updated"].textContent.includes("Invalid"),
+        "Safari-safe timestamp must not render Invalid Date");
+}
+
+async function testSafariTimestampAndEurNullAndXssEscaping() {
+    const h = createHarness({
+        initialStatus: { state: "stopped", skip_counter: 0 },
+        playlist: [],
+        settings: { currency: "EUR" },
+        prices: {
+            failures: 0,
+            prices: [
+                { metal: "GC=F", name: "<img src=x onerror=alert(1)>", price_cad: 3600, price_eur: null, change_eur: null, change_percent: 0.5, fetched_at: "2026-12-15 06:00:00" },
+            ],
+        },
+    });
+    await h.flush();
+
+    const helpers = h.sandbox.__tickerHelpers;
+    assert.ok(helpers.parseUtcTimestamp("2026-12-15 06:00:00") instanceof Date);
+    assert.ok(helpers.parseUtcTimestamp("2026-12-15T06:00:00Z") instanceof Date);
+    assert.strictEqual(helpers.parseUtcTimestamp("garbage"), null);
+    assert.strictEqual(helpers.fmtTime("garbage"), "--:--");
+
+    // Mixed timestamps: latest is T06:05:00Z even though '2026-12-15 07:00:00' is later in time
+    const latest = helpers.getLatestFetchedAt([
+        { fetched_at: "2026-12-15T06:05:00Z" },
+        { fetched_at: "2026-12-15 07:00:00" },
+    ]);
+    assert.strictEqual(latest, "2026-12-15 07:00:00");
+
+    const html = h.elements["ticker-content"].innerHTML;
+    assert.ok(!html.includes("<img"), "metal name must be HTML-escaped");
+    assert.ok(html.includes("\u2014"), "null EUR price must render em-dash, not 0.00");
+    assert.ok(!html.includes("0.00"), "null EUR price must never render 0.00");
+}
+
+async function testEmptyingPlaylistTearsDownActiveImageSlide() {
+    const h = createHarness({
+        initialStatus: { state: "playing", skip_counter: 0 },
+        playlist: [{ filename: "slide.jpg", enabled: 1, exists: true, type: "image" }],
+    });
+    await h.flush();
+
+    assert.strictEqual(h.elements["image-player"].style.display, "block");
+    assert.strictEqual(h.timeouts.size, 1, "image timer should be active");
+
+    h.state.playlist = [];
+    h.fetchPlaylistAgain();
+    await h.flush();
+
+    assert.strictEqual(h.elements["image-player"].style.display, "none");
+    assert.strictEqual(h.timeouts.size, 0, "image timer must be cleared when playlist is emptied");
+    assert.strictEqual(h.elements.splash.style.display, "flex");
+    assert.strictEqual(h.state.reports[h.state.reports.length - 1].current_video, null);
+}
+
+async function testInitialSkipCounterSyncedAndResetHandled() {
+    const h = createHarness({
+        initialStatus: { state: "playing", skip_counter: 5 },
+        playlist: PLAYLIST,
+    });
+    await h.flush();
+
+    // Must start on item 0 ("a.mp4"), NOT spuriously skip to item 1 ("b.mp4")
+    assert.strictEqual(h.elements.player.src, "/videos/a.mp4");
+
+    // Server restarts and skip_counter resets to 0 -> must NOT skip
+    h.state.status = { state: "playing", skip_counter: 0 };
+    h.pollStatusAgain();
+    await h.flush();
+    assert.strictEqual(h.elements.player.src, "/videos/a.mp4");
+
+    // Next real skip (0 -> 1) MUST advance to "b.mp4"
+    h.state.status = { state: "playing", skip_counter: 1 };
+    h.pollStatusAgain();
+    await h.flush();
+    assert.strictEqual(h.elements.player.src, "/videos/b.mp4");
+}
+
+async function testChartFallsBackToCadWhenEurUnavailable() {
+    const h = createHarness({
+        initialStatus: { state: "playing", skip_counter: 0 },
+        playlist: PLAYLIST,
+        enableChart: true,
+        settings: {
+            currency: "EUR",
+            chart_frequency: "1",
+            chart_metals: '{"GC=F":["5d"]}',
+        },
+        chartData: {
+            symbol: "GC=F",
+            name: "Gold",
+            period: "5d",
+            period_label: "1 Week",
+            labels: ["Dec 14", "Dec 15"],
+            prices_usd: [2600, 2650],
+            prices_cad: [3500, 3600],
+            prices_eur: null,
+        },
+    });
+    await h.flush();
+
+    // Video ends -> chart slide triggers (frequency = 1)
+    h.elements.player.dispatch("ended");
+    await h.flush();
+
+    assert.strictEqual(h.state.chartConfigs.length, 1);
+    assert.deepStrictEqual(h.state.chartConfigs[0].data.datasets[0].data, [3500, 3600]);
+    assert.ok(h.elements["chart-title"].textContent.includes("(CAD)"),
+        "chart title must reflect fallback currency CAD when EUR is null");
 }
 
 async function main() {
@@ -255,6 +397,11 @@ async function main() {
         ["stop returns to splash", testStoppedStaysStopped],
         ["watchdog rescues splash while playing", testWatchdogRescuesSplashWhilePlaying],
         ["watchdog leaves a stopped display alone", testWatchdogLeavesAStoppedDisplayAlone],
+        ["offline cached ticker renders with warning", testOfflineCachedTickerStillRendersPricesWithWarning],
+        ["safari timestamp, EUR null, and XSS escaping", testSafariTimestampAndEurNullAndXssEscaping],
+        ["emptying playlist tears down active image slide", testEmptyingPlaylistTearsDownActiveImageSlide],
+        ["initial skip counter synced and server reset handled", testInitialSkipCounterSyncedAndResetHandled],
+        ["chart falls back to CAD when EUR is null", testChartFallsBackToCadWhenEurUnavailable],
     ];
 
     let failed = 0;
