@@ -15,9 +15,18 @@ def create_tray_icon_image(size=64):
     img = Image.new('RGBA', (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     pad = max(2, size // 16)
-    draw.ellipse((pad, pad, size - pad, size - pad), fill=(255, 215, 0, 255), outline=(184, 134, 11, 255), width=max(2, size // 16))
+    draw.ellipse(
+        (pad, pad, size - pad, size - pad),
+        fill=(255, 215, 0, 255),
+        outline=(184, 134, 11, 255),
+        width=max(2, size // 16),
+    )
     inner = size // 4
-    draw.ellipse((inner, inner, size - inner, size - inner), outline=(255, 244, 179, 220), width=max(1, size // 24))
+    draw.ellipse(
+        (inner, inner, size - inner, size - inner),
+        outline=(255, 244, 179, 220),
+        width=max(1, size // 24),
+    )
     return img
 
 
@@ -53,6 +62,15 @@ class SignageTray:
     def admin_url(self):
         return f'http://localhost:{self.port}/admin'
 
+    def refresh_menu(self):
+        """Rebuild the native Windows HMENU when monitor topology, selection, or visibility changes."""
+        icon = self._icon
+        if icon is not None:
+            try:
+                icon.update_menu()
+            except Exception as e:
+                logger.debug('Tray update_menu failed: %s', e)
+
     def open_admin(self, _icon=None, _item=None):
         logger.info('Tray: Open Admin (%s)', self.admin_url)
         try:
@@ -66,6 +84,8 @@ class SignageTray:
             self._on_move_monitor_fn(monitor_idx)
         except Exception as e:
             logger.error('Tray Move Display failed: %s', e)
+        finally:
+            self.refresh_menu()
 
     def toggle_display(self, _icon=None, _item=None):
         logger.info('Tray: Toggle Display visibility')
@@ -73,6 +93,8 @@ class SignageTray:
             self._on_toggle_display_fn()
         except Exception as e:
             logger.error('Tray Toggle Display failed: %s', e)
+        finally:
+            self.refresh_menu()
 
     def identify_monitors(self, _icon=None, _item=None):
         logger.info('Tray: Identify Monitors')

@@ -3,6 +3,7 @@
 import logging
 import os
 import threading
+import time
 
 from utils.monitors import (
     enable_dpi_awareness,
@@ -35,6 +36,7 @@ class DisplayManager:
         place_window_fn=None,
         get_window_rect_fn=None,
         identify_fn=None,
+        on_state_change_fn=None,
     ):
         self.port = int(port)
         self.storage_dir = storage_dir
@@ -44,6 +46,7 @@ class DisplayManager:
         self._place_window_fn = place_window_fn or place_borderless_window_win32
         self._get_window_rect_fn = get_window_rect_fn or get_window_rect_win32
         self._identify_fn = identify_fn or show_identify_overlays
+        self._on_state_change_fn = on_state_change_fn
 
         self._lock = threading.RLock()
         self._window = None
@@ -68,9 +71,42 @@ class DisplayManager:
         with self._lock:
             return self._window is not None and self._visible
 
+    def set_on_state_change(self, callback):
+        """Register a listener invoked when visibility or monitor topology changes (e.g. tray menu refresh)."""
+        self._on_state_change_fn = callback
+
+    def _notify_state_change(self):
+        cb = self._on_state_change_fn
+        if callable(cb):
+            try:
+                cb()
+            except Exception as e:
+                logger.debug('on_state_change callback error: %s', e)
+
+    def _resolve_native_form(self):
+        """Lazily resolve and cache the underlying WinForms Form once pywebview creates it."""
+        form = self._native_form
+        if form is None and self._window is not None:
+            form = getattr(self._window, 'native', None)
+            if form is not None:
+                self._native_form = form
+        return form
+
+    def _wait_for_native_form(self, timeout=5.0):
+        """Wait briefly for pywebview's main thread to finish constructing window.native."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            form = self._resolve_native_form()
+            if form is not None:
+                return form
+            if self._quitting or self._window is None:
+                return None
+            time.sleep(0.05)
+        return self._resolve_native_form()
+
     def _run_on_ui_thread(self, fn):
         """Marshal a callable onto the WinForms UI thread when required."""
-        form = self._native_form
+        form = self._resolve_native_form()
         if form is not None and getattr(form, 'InvokeRequired', False):
             invoke = getattr(form, 'Invoke', None)
             if callable(invoke):
@@ -97,10 +133,7 @@ class DisplayManager:
 
     def _get_hwnd_on_ui_thread(self):
         """Extract the Win32 HWND from the underlying WinForms Form on the UI thread."""
-        form = self._native_form
-        if form is None and self._window is not None:
-            form = getattr(self._window, 'native', None)
-            self._native_form = form
+        form = self._resolve_native_form()
         if form is None:
             return None
         handle = getattr(form, 'Handle', None)
@@ -117,14 +150,13 @@ class DisplayManager:
         if win is None:
             return False
 
-        if ensure_shown:
-            if not self._visible:
-                try:
-                    win.load_url(self.display_url)
-                except Exception as e:
-                    logger.warning('Failed to load display URL before showing: %s', e)
-                win.show()
-                self._visible = True
+        if ensure_shown and not self._visible:
+            try:
+                win.load_url(self.display_url)
+            except Exception as e:
+                logger.warning('Failed to load display URL before showing: %s', e)
+            win.show()
+            self._visible = True
 
         hwnd = self._get_hwnd_on_ui_thread()
         if hwnd:
@@ -133,7 +165,6 @@ class DisplayManager:
                 return True
             logger.warning('Win32 placement returned False; falling back to pywebview move/resize')
 
-        # Fallback if HWND unavailable (e.g. non-WinForms test stub)
         try:
             win.move(int(x), int(y))
             if width and height:
@@ -160,6 +191,9 @@ class DisplayManager:
             was_visible = self._visible
             self._last_topology = monitor_topology_signature(monitors)
 
+        # Ensure native form reference is resolved before marshaling so we never run off UI thread.
+        self._resolve_native_form()
+
         try:
             ok = self._run_on_ui_thread(
                 lambda: self._apply_placement_on_ui_thread(x, y, width, height, ensure_shown=True)
@@ -171,6 +205,7 @@ class DisplayManager:
         if not ok:
             return FAILED, (x, y)
 
+        self._notify_state_change()
         return (MOVED if was_visible else SHOWN), (x, y)
 
     def move_if_visible(self, monitor_idx=None):
@@ -185,6 +220,8 @@ class DisplayManager:
             if self._window is None:
                 return False
 
+        self._resolve_native_form()
+
         def _do_hide():
             win = self._window
             if win is None:
@@ -198,10 +235,14 @@ class DisplayManager:
             return True
 
         try:
-            return bool(self._run_on_ui_thread(_do_hide))
+            hidden = bool(self._run_on_ui_thread(_do_hide))
         except Exception as e:
             logger.warning('Failed to hide display window: %s', e)
             return False
+
+        if hidden:
+            self._notify_state_change()
+        return hidden
 
     def _on_closing(self):
         """Intercept manual close (e.g. Alt+F4): hide instead of killing the server/tray."""
@@ -223,8 +264,9 @@ class DisplayManager:
     def check_display_placement_once(self):
         """Single HDMI-reconnect / geometry-drift check tick. Returns True if repositioned."""
         with self._lock:
-            if self._quitting or self._window is None or not self._visible:
+            if self._quitting or self._window is None:
                 return False
+            is_vis = self._visible
             prev_topology = self._last_topology
 
         monitors = self._get_monitors_fn()
@@ -232,12 +274,22 @@ class DisplayManager:
             return False
 
         current_topology = monitor_topology_signature(monitors)
+        topology_changed = prev_topology is not None and current_topology != prev_topology
+
+        with self._lock:
+            self._last_topology = current_topology
+
+        # Even if display is hidden, refresh tray monitor submenu when HDMI topology changes.
+        if topology_changed:
+            self._notify_state_change()
+
+        if not is_vis:
+            return False
+
         monitor_idx = self._get_monitor_idx_fn()
         target_x, target_y, target_w, target_h = resolve_display_position(monitor_idx, monitors=monitors)
 
-        topology_changed = prev_topology is not None and current_topology != prev_topology
         rect_drifted = False
-
         try:
             actual_rect = self._run_on_ui_thread(
                 lambda: self._get_window_rect_fn(self._get_hwnd_on_ui_thread())
@@ -249,9 +301,6 @@ class DisplayManager:
             expected_rect = (int(target_x), int(target_y), int(target_w), int(target_h))
             if actual_rect != expected_rect:
                 rect_drifted = True
-
-        with self._lock:
-            self._last_topology = current_topology
 
         if topology_changed or rect_drifted:
             reason = 'display topology change (HDMI reconnect/resize)' if topology_changed else 'window geometry drift'
@@ -309,27 +358,28 @@ class DisplayManager:
                 self._native_form = None
                 self._visible = False
 
-    def run_gui_loop(self, auto_launch=True, on_started=None):
+    def run_gui_loop(self, auto_launch=True, on_started=None, webview_mod=None):
         """Start pywebview WebView2 on the main thread.
 
         Returns True if the GUI loop ran and exited normally, or False if
         pywebview / WebView2 could not start (allowing graceful headless fallback).
         """
-        if os.name != 'nt':
-            logger.info('Non-Windows platform — running in headless server mode')
-            return False
+        if webview_mod is None:
+            if os.name != 'nt':
+                logger.info('Non-Windows platform — running in headless server mode')
+                return False
 
-        enable_dpi_awareness()
-        os.environ.setdefault(
-            'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS',
-            '--autoplay-policy=no-user-gesture-required',
-        )
+            enable_dpi_awareness()
+            os.environ.setdefault(
+                'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS',
+                '--autoplay-policy=no-user-gesture-required',
+            )
 
-        try:
-            import webview
-        except Exception as e:
-            logger.warning('pywebview unavailable (%s) — running in headless server mode', e)
-            return False
+            try:
+                import webview as webview_mod
+            except Exception as e:
+                logger.warning('pywebview unavailable (%s) — running in headless server mode', e)
+                return False
 
         os.makedirs(self.storage_dir, exist_ok=True)
         monitors = self._get_monitors_fn()
@@ -351,7 +401,7 @@ class DisplayManager:
         }
 
         try:
-            window = webview.create_window(**win_kwargs)
+            window = webview_mod.create_window(**win_kwargs)
             window.events.closing += self._on_closing
         except Exception as e:
             logger.error('Failed to create WebView2 window (%s) — falling back to headless mode', e)
@@ -363,8 +413,8 @@ class DisplayManager:
             self._last_topology = monitor_topology_signature(monitors)
 
         def _on_webview_started():
-            with self._lock:
-                self._native_form = getattr(window, 'native', None)
+            # Wait until pywebview's WinForms BrowserForm is actually created before placing.
+            self._wait_for_native_form(timeout=5.0)
             if auto_launch:
                 self.show_on_monitor(monitor_idx=self._get_monitor_idx_fn())
             self.start_watcher()
@@ -375,7 +425,7 @@ class DisplayManager:
                     logger.error('on_started callback failed: %s', e)
 
         try:
-            webview.start(
+            webview_mod.start(
                 func=_on_webview_started,
                 gui='edgechromium',
                 private_mode=False,

@@ -4,7 +4,6 @@ import ctypes
 import logging
 import os
 import threading
-import time
 
 logger = logging.getLogger('signage')
 
@@ -55,12 +54,14 @@ ERROR_CLASS_ALREADY_EXISTS = 1410
 IDENTIFY_CLASS_NAME = 'PreciousMetalsIdentifyOverlay'
 IDENTIFY_TIMER_ID = 1
 
+_UNSET = object()
+
 _dpi_initialized = False
 _identify_lock = threading.Lock()
-_active_identify_hwnds = []
 _identify_class_registered = False
 _identify_wndproc_ref = None  # keep ctypes callback alive for process lifetime
-_identify_window_data = {}    # hwnd -> dict(number, title, subtitle)
+_identify_window_data = {}    # hwnd -> dict(number, subtitle, run_remaining)
+_active_identify_runs = []    # list of sets of hwnds, one set per active overlay thread
 
 
 def enable_dpi_awareness():
@@ -286,9 +287,6 @@ def get_monitor_list():
         return None
 
 
-_UNSET = object()
-
-
 def resolve_display_position(monitor_idx, monitors=_UNSET):
     """Return (x, y, width, height) for the selected monitor index.
 
@@ -422,11 +420,118 @@ def compute_identify_overlay_rect(monitor):
     return ox, oy, ow, oh
 
 
+def _configure_identify_win32_prototypes(user32, gdi32, kernel32, rect_cls, paintstruct_cls, wndclassex_cls, msg_cls):
+    """Declare explicit 64-bit safe ctypes argtypes/restypes for every Win32/GDI overlay call."""
+    HANDLE = ctypes.c_void_p
+    HWND = ctypes.c_void_p
+    HDC = ctypes.c_void_p
+    HBRUSH = ctypes.c_void_p
+    HFONT = ctypes.c_void_p
+    HGDIOBJ = ctypes.c_void_p
+    HINSTANCE = ctypes.c_void_p
+    WPARAM = ctypes.c_size_t
+    LPARAM = ctypes.c_ssize_t
+    LRESULT = ctypes.c_ssize_t
+    UINT = ctypes.c_uint
+    DWORD = ctypes.c_uint32
+    INT = ctypes.c_int
+    BOOL = ctypes.c_int
+    LPCWSTR = ctypes.c_wchar_p
+    UINT_PTR = ctypes.c_size_t
+
+    kernel32.GetModuleHandleW.argtypes = [LPCWSTR]
+    kernel32.GetModuleHandleW.restype = HINSTANCE
+
+    user32.DefWindowProcW.argtypes = [HWND, UINT, WPARAM, LPARAM]
+    user32.DefWindowProcW.restype = LRESULT
+
+    user32.RegisterClassExW.argtypes = [ctypes.POINTER(wndclassex_cls)]
+    user32.RegisterClassExW.restype = ctypes.c_uint16
+
+    user32.CreateWindowExW.argtypes = [
+        DWORD, LPCWSTR, LPCWSTR, DWORD,
+        INT, INT, INT, INT,
+        HWND, HANDLE, HINSTANCE, ctypes.c_void_p,
+    ]
+    user32.CreateWindowExW.restype = HWND
+
+    user32.PostMessageW.argtypes = [HWND, UINT, WPARAM, LPARAM]
+    user32.PostMessageW.restype = BOOL
+
+    user32.ShowWindow.argtypes = [HWND, INT]
+    user32.ShowWindow.restype = BOOL
+
+    user32.UpdateWindow.argtypes = [HWND]
+    user32.UpdateWindow.restype = BOOL
+
+    user32.SetTimer.argtypes = [HWND, UINT_PTR, UINT, ctypes.c_void_p]
+    user32.SetTimer.restype = UINT_PTR
+
+    user32.KillTimer.argtypes = [HWND, UINT_PTR]
+    user32.KillTimer.restype = BOOL
+
+    user32.DestroyWindow.argtypes = [HWND]
+    user32.DestroyWindow.restype = BOOL
+
+    user32.PostQuitMessage.argtypes = [INT]
+    user32.PostQuitMessage.restype = None
+
+    user32.GetMessageW.argtypes = [ctypes.POINTER(msg_cls), HWND, UINT, UINT]
+    user32.GetMessageW.restype = BOOL
+
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(msg_cls)]
+    user32.TranslateMessage.restype = BOOL
+
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(msg_cls)]
+    user32.DispatchMessageW.restype = LRESULT
+
+    user32.BeginPaint.argtypes = [HWND, ctypes.POINTER(paintstruct_cls)]
+    user32.BeginPaint.restype = HDC
+
+    user32.EndPaint.argtypes = [HWND, ctypes.POINTER(paintstruct_cls)]
+    user32.EndPaint.restype = BOOL
+
+    user32.GetClientRect.argtypes = [HWND, ctypes.POINTER(rect_cls)]
+    user32.GetClientRect.restype = BOOL
+
+    user32.FillRect.argtypes = [HDC, ctypes.POINTER(rect_cls), HBRUSH]
+    user32.FillRect.restype = INT
+
+    user32.DrawTextW.argtypes = [HDC, LPCWSTR, INT, ctypes.POINTER(rect_cls), UINT]
+    user32.DrawTextW.restype = INT
+
+    gdi32.CreateSolidBrush.argtypes = [DWORD]
+    gdi32.CreateSolidBrush.restype = HBRUSH
+
+    gdi32.CreateFontW.argtypes = [
+        INT, INT, INT, INT, INT,
+        DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD,
+        LPCWSTR,
+    ]
+    gdi32.CreateFontW.restype = HFONT
+
+    gdi32.SelectObject.argtypes = [HDC, HGDIOBJ]
+    gdi32.SelectObject.restype = HGDIOBJ
+
+    gdi32.DeleteObject.argtypes = [HGDIOBJ]
+    gdi32.DeleteObject.restype = BOOL
+
+    gdi32.SetBkMode.argtypes = [HDC, INT]
+    gdi32.SetBkMode.restype = INT
+
+    gdi32.SetTextColor.argtypes = [HDC, DWORD]
+    gdi32.SetTextColor.restype = DWORD
+
+
 def _close_active_identify_overlays_win32(user32):
-    """Ask any currently open Identify overlay windows to close."""
+    """Ask every currently active Identify run's overlay windows to close cleanly.
+
+    Does NOT clear each run's per-thread remaining set — each owning thread's
+    WM_DESTROY removes its own HWNDs and calls PostQuitMessage(0) once ALL of
+    that thread's windows have been destroyed.
+    """
     with _identify_lock:
-        hwnds = list(_active_identify_hwnds)
-        _active_identify_hwnds.clear()
+        hwnds = [hwnd for run_set in _active_identify_runs for hwnd in list(run_set)]
     for hwnd in hwnds:
         try:
             user32.PostMessageW(ctypes.c_void_p(hwnd), WM_CLOSE, 0, 0)
@@ -434,77 +539,85 @@ def _close_active_identify_overlays_win32(user32):
             pass
 
 
-def _run_identify_overlays_win32(monitors, duration_sec):
+def _run_identify_overlays_win32(monitors, duration_sec, user32=None, gdi32=None, kernel32=None):
     """Create native borderless topmost GDI overlay cards on every monitor for duration_sec."""
     global _identify_class_registered, _identify_wndproc_ref
-    from ctypes import wintypes
 
     enable_dpi_awareness()
-    user32 = ctypes.WinDLL('user32', use_last_error=True)
-    gdi32 = ctypes.WinDLL('gdi32', use_last_error=True)
-    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    if user32 is None:
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+    if gdi32 is None:
+        gdi32 = ctypes.WinDLL('gdi32', use_last_error=True)
+    if kernel32 is None:
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
 
-    _close_active_identify_overlays_win32(user32)
-
-    WNDPROC = ctypes.WINFUNCTYPE(
+    functype = getattr(ctypes, 'WINFUNCTYPE', ctypes.CFUNCTYPE)
+    WNDPROC = functype(
         ctypes.c_ssize_t,
-        wintypes.HWND,
-        wintypes.UINT,
-        wintypes.WPARAM,
-        wintypes.LPARAM,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
     )
+
+    class POINT(ctypes.Structure):
+        _fields_ = [
+            ('x', ctypes.c_long),
+            ('y', ctypes.c_long),
+        ]
 
     class RECT(ctypes.Structure):
         _fields_ = [
-            ('left', wintypes.LONG),
-            ('top', wintypes.LONG),
-            ('right', wintypes.LONG),
-            ('bottom', wintypes.LONG),
+            ('left', ctypes.c_long),
+            ('top', ctypes.c_long),
+            ('right', ctypes.c_long),
+            ('bottom', ctypes.c_long),
         ]
 
     class PAINTSTRUCT(ctypes.Structure):
         _fields_ = [
-            ('hdc', wintypes.HDC),
-            ('fErase', wintypes.BOOL),
+            ('hdc', ctypes.c_void_p),
+            ('fErase', ctypes.c_int),
             ('rcPaint', RECT),
-            ('fRestore', wintypes.BOOL),
-            ('fIncUpdate', wintypes.BOOL),
-            ('rgbReserved', wintypes.BYTE * 32),
+            ('fRestore', ctypes.c_int),
+            ('fIncUpdate', ctypes.c_int),
+            ('rgbReserved', ctypes.c_ubyte * 32),
         ]
 
     class WNDCLASSEXW(ctypes.Structure):
         _fields_ = [
-            ('cbSize', wintypes.UINT),
-            ('style', wintypes.UINT),
+            ('cbSize', ctypes.c_uint),
+            ('style', ctypes.c_uint),
             ('lpfnWndProc', WNDPROC),
             ('cbClsExtra', ctypes.c_int),
             ('cbWndExtra', ctypes.c_int),
-            ('hInstance', wintypes.HINSTANCE),
-            ('hIcon', wintypes.HICON),
-            ('hCursor', wintypes.HCURSOR),
-            ('hbrBackground', wintypes.HBRUSH),
-            ('lpszMenuName', wintypes.LPCWSTR),
-            ('lpszClassName', wintypes.LPCWSTR),
-            ('hIconSm', wintypes.HICON),
+            ('hInstance', ctypes.c_void_p),
+            ('hIcon', ctypes.c_void_p),
+            ('hCursor', ctypes.c_void_p),
+            ('hbrBackground', ctypes.c_void_p),
+            ('lpszMenuName', ctypes.c_wchar_p),
+            ('lpszClassName', ctypes.c_wchar_p),
+            ('hIconSm', ctypes.c_void_p),
         ]
 
     class MSG(ctypes.Structure):
         _fields_ = [
-            ('hwnd', wintypes.HWND),
-            ('message', wintypes.UINT),
-            ('wParam', wintypes.WPARAM),
-            ('lParam', wintypes.LPARAM),
-            ('time', wintypes.DWORD),
-            ('pt', wintypes.POINT),
+            ('hwnd', ctypes.c_void_p),
+            ('message', ctypes.c_uint),
+            ('wParam', ctypes.c_size_t),
+            ('lParam', ctypes.c_ssize_t),
+            ('time', ctypes.c_uint32),
+            ('pt', POINT),
         ]
 
-    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    _configure_identify_win32_prototypes(user32, gdi32, kernel32, RECT, PAINTSTRUCT, WNDCLASSEXW, MSG)
+    _close_active_identify_overlays_win32(user32)
 
     def _rgb(r, g, b):
         return r | (g << 8) | (b << 16)
 
     def _wndproc(hwnd, msg, wparam, lparam):
+        hwnd_int = int(hwnd or 0)
         if msg == WM_PAINT:
             ps = PAINTSTRUCT()
             hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
@@ -519,10 +632,13 @@ def _run_identify_overlays_win32(monitors, duration_sec):
                         inner = RECT(rc.left + 4, rc.top + 4, rc.right - 4, rc.bottom - 4)
                         user32.FillRect(hdc, ctypes.byref(inner), bg_brush)
                     finally:
-                        gdi32.DeleteObject(bg_brush)
-                        gdi32.DeleteObject(border_brush)
+                        if bg_brush:
+                            gdi32.DeleteObject(bg_brush)
+                        if border_brush:
+                            gdi32.DeleteObject(border_brush)
 
-                    info = _identify_window_data.get(int(hwnd), {})
+                    with _identify_lock:
+                        info = dict(_identify_window_data.get(hwnd_int, {}))
                     num_text = str(info.get('number', '?'))
                     sub_text = str(info.get('subtitle', ''))
 
@@ -534,11 +650,15 @@ def _run_identify_overlays_win32(monitors, duration_sec):
                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                         CLEARTYPE_QUALITY, DEFAULT_PITCH, 'Segoe UI',
                     )
-                    old_font = gdi32.SelectObject(hdc, num_font)
-                    num_rect = RECT(rc.left + 16, rc.top + 18, rc.right - 16, rc.bottom - 88)
-                    user32.DrawTextW(hdc, num_text, -1, ctypes.byref(num_rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-                    gdi32.SelectObject(hdc, old_font)
-                    gdi32.DeleteObject(num_font)
+                    if num_font:
+                        old_font = gdi32.SelectObject(hdc, num_font)
+                        num_rect = RECT(rc.left + 16, rc.top + 18, rc.right - 16, rc.bottom - 88)
+                        user32.DrawTextW(
+                            hdc, num_text, -1, ctypes.byref(num_rect),
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        )
+                        gdi32.SelectObject(hdc, old_font)
+                        gdi32.DeleteObject(num_font)
 
                     gdi32.SetTextColor(hdc, _rgb(200, 200, 200))
                     sub_font = gdi32.CreateFontW(
@@ -546,14 +666,15 @@ def _run_identify_overlays_win32(monitors, duration_sec):
                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                         CLEARTYPE_QUALITY, DEFAULT_PITCH, 'Segoe UI',
                     )
-                    old_font = gdi32.SelectObject(hdc, sub_font)
-                    sub_rect = RECT(rc.left + 20, rc.bottom - 76, rc.right - 20, rc.bottom - 20)
-                    user32.DrawTextW(
-                        hdc, sub_text, -1, ctypes.byref(sub_rect),
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    )
-                    gdi32.SelectObject(hdc, old_font)
-                    gdi32.DeleteObject(sub_font)
+                    if sub_font:
+                        old_font = gdi32.SelectObject(hdc, sub_font)
+                        sub_rect = RECT(rc.left + 20, rc.bottom - 76, rc.right - 20, rc.bottom - 20)
+                        user32.DrawTextW(
+                            hdc, sub_text, -1, ctypes.byref(sub_rect),
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        )
+                        gdi32.SelectObject(hdc, old_font)
+                        gdi32.DeleteObject(sub_font)
                 finally:
                     user32.EndPaint(hwnd, ctypes.byref(ps))
             return 0
@@ -564,12 +685,17 @@ def _run_identify_overlays_win32(monitors, duration_sec):
             return 0
 
         if msg == WM_DESTROY:
-            _identify_window_data.pop(int(hwnd), None)
+            should_quit = False
             with _identify_lock:
-                if int(hwnd) in _active_identify_hwnds:
-                    _active_identify_hwnds.remove(int(hwnd))
-                remaining = len(_active_identify_hwnds)
-            if remaining == 0:
+                info = _identify_window_data.pop(hwnd_int, None)
+                if info is not None:
+                    run_remaining = info['run_remaining']
+                    run_remaining.discard(hwnd_int)
+                    if not run_remaining:
+                        if run_remaining in _active_identify_runs:
+                            _active_identify_runs.remove(run_remaining)
+                        should_quit = True
+            if should_quit:
                 user32.PostQuitMessage(0)
             return 0
 
@@ -590,9 +716,12 @@ def _run_identify_overlays_win32(monitors, duration_sec):
                 return
             _identify_class_registered = True
 
-    created = []
+    run_remaining = set()
     ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
     duration_ms = max(500, int(duration_sec * 1000))
+
+    with _identify_lock:
+        _active_identify_runs.append(run_remaining)
 
     for m in monitors:
         ox, oy, ow, oh = compute_identify_overlay_rect(m)
@@ -606,30 +735,45 @@ def _run_identify_overlays_win32(monitors, duration_sec):
         )
         if not hwnd:
             continue
+        hwnd_int = int(hwnd)
         primary_tag = ' (Primary)' if m.get('is_primary') else ''
         subtitle = f'{m["width"]}x{m["height"]} \u2014 {m["name"]}{primary_tag}'
-        _identify_window_data[int(hwnd)] = {
-            'number': m['index'] + 1,
-            'subtitle': subtitle,
-        }
-        created.append(int(hwnd))
+        with _identify_lock:
+            run_remaining.add(hwnd_int)
+            _identify_window_data[hwnd_int] = {
+                'number': m['index'] + 1,
+                'subtitle': subtitle,
+                'run_remaining': run_remaining,
+            }
         user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
         user32.UpdateWindow(hwnd)
         user32.SetTimer(hwnd, IDENTIFY_TIMER_ID, duration_ms, None)
 
-    if not created:
+    if not run_remaining:
+        with _identify_lock:
+            if run_remaining in _active_identify_runs:
+                _active_identify_runs.remove(run_remaining)
         return
 
-    with _identify_lock:
-        _active_identify_hwnds.extend(created)
-
     msg = MSG()
-    deadline = time.monotonic() + duration_sec + 2.0
-    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-        user32.TranslateMessage(ctypes.byref(msg))
-        user32.DispatchMessageW(ctypes.byref(msg))
-        if time.monotonic() > deadline:
-            break
+    try:
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+    finally:
+        # Guarantee zero leaked windows or run records if the loop exits unexpectedly
+        with _identify_lock:
+            leftover = list(run_remaining)
+            run_remaining.clear()
+            if run_remaining in _active_identify_runs:
+                _active_identify_runs.remove(run_remaining)
+            for hwnd_int in leftover:
+                _identify_window_data.pop(hwnd_int, None)
+        for hwnd_int in leftover:
+            try:
+                user32.DestroyWindow(ctypes.c_void_p(hwnd_int))
+            except Exception:
+                pass
 
 
 def show_identify_overlays(monitors, duration_sec=3.0):

@@ -467,19 +467,43 @@
         });
     }
 
-    // Monitor picker (XSS-safe DOM option creation)
+    // Monitor picker (XSS-safe DOM option creation; preserves disconnected saved index)
     var savedMonitorIndex = "1";
+
+    function ensureMonitorSelection(targetVal) {
+        var val = (targetVal !== undefined && targetVal !== null && targetVal !== "")
+            ? String(targetVal) : "0";
+        var exists = false;
+        var opts = setDisplayMonitor.options || setDisplayMonitor.children || [];
+        for (var i = 0; i < opts.length; i++) {
+            if (String(opts[i].value) === val) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists && /^\d+$/.test(val)) {
+            var opt = document.createElement("option");
+            opt.value = val;
+            opt.textContent = "Monitor " + (parseInt(val, 10) + 1) + " (currently disconnected)";
+            setDisplayMonitor.appendChild(opt);
+        }
+        setDisplayMonitor.value = val;
+    }
 
     function loadMonitors() {
         fetch("/api/monitors")
             .then(r => r.json())
             .then(monitors => {
                 setDisplayMonitor.innerHTML = "";
+                if (setDisplayMonitor.children && Array.isArray(setDisplayMonitor.children)) {
+                    setDisplayMonitor.children.length = 0;
+                }
                 if (!Array.isArray(monitors) || monitors.length === 0) {
                     const opt = document.createElement("option");
                     opt.value = "0";
                     opt.textContent = "Monitor detection unavailable";
                     setDisplayMonitor.appendChild(opt);
+                    ensureMonitorSelection(savedMonitorIndex);
                     return;
                 }
                 monitors.forEach(m => {
@@ -490,14 +514,18 @@
                         + m.width + "x" + m.height + " (" + m.name + ")" + primaryTag;
                     setDisplayMonitor.appendChild(opt);
                 });
-                setDisplayMonitor.value = savedMonitorIndex;
+                ensureMonitorSelection(savedMonitorIndex);
             })
             .catch(() => {
                 setDisplayMonitor.innerHTML = "";
+                if (setDisplayMonitor.children && Array.isArray(setDisplayMonitor.children)) {
+                    setDisplayMonitor.children.length = 0;
+                }
                 const opt = document.createElement("option");
                 opt.value = "0";
                 opt.textContent = "Could not detect monitors";
                 setDisplayMonitor.appendChild(opt);
+                ensureMonitorSelection(savedMonitorIndex);
             });
     }
 
@@ -558,8 +586,9 @@
 
                 setMediaMuted.checked = s.media_muted !== "false";
 
-                savedMonitorIndex = s.display_monitor || "1";
-                setDisplayMonitor.value = savedMonitorIndex;
+                savedMonitorIndex = (s.display_monitor !== undefined && s.display_monitor !== null && s.display_monitor !== "")
+                    ? String(s.display_monitor) : "1";
+                ensureMonitorSelection(savedMonitorIndex);
 
                 setAutoStart.checked = s.auto_launch_display !== "false";
             })
@@ -568,6 +597,8 @@
 
     document.getElementById("btn-save-settings").addEventListener("click", function () {
         const mode = document.querySelector('input[name="tickerMode"]:checked').value;
+        const selectedMonitor = (setDisplayMonitor.value !== "" && setDisplayMonitor.value != null)
+            ? setDisplayMonitor.value : savedMonitorIndex;
         const payload = {
             ticker_enabled:      setTickerEnabled.checked ? "true" : "false",
             ticker_mode:         mode,
@@ -578,7 +609,7 @@
             chart_duration:      setChartDuration.value,
             image_duration:      setImageDuration.value,
             media_muted:         setMediaMuted.checked ? "true" : "false",
-            display_monitor:     setDisplayMonitor.value,
+            display_monitor:     selectedMonitor,
             auto_launch_display: setAutoStart.checked ? "true" : "false",
         };
 

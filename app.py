@@ -241,7 +241,7 @@ def _parse_bool_setting(value):
 
 
 def _parse_int_setting(value, min_val, max_val):
-    if isinstance(value, bool):
+    if isinstance(value, (bool, float)):
         raise ValueError(f'must be an integer between {min_val} and {max_val}')
     try:
         parsed = int(value)
@@ -395,7 +395,9 @@ def api_playlist():
 
 @app.route('/api/playlist/add', methods=['POST'])
 def api_playlist_add():
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'invalid payload'}), 400
     filename = data.get('filename')
     if not filename or not isinstance(filename, str):
         return jsonify({'error': 'filename is required'}), 400
@@ -452,9 +454,11 @@ def api_playlist_add_all():
 
 @app.route('/api/playlist/remove', methods=['POST'])
 def api_playlist_remove():
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'invalid payload'}), 400
     raw_id = data.get('id')
-    if raw_id is None or isinstance(raw_id, bool):
+    if raw_id is None or isinstance(raw_id, (bool, float)):
         return jsonify({'error': 'id is required'}), 400
     try:
         item_id = int(raw_id)
@@ -481,14 +485,16 @@ def api_playlist_remove():
 
 @app.route('/api/playlist/reorder', methods=['POST'])
 def api_playlist_reorder():
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'invalid payload'}), 400
     order = data.get('order')
     if not order or not isinstance(order, list):
         return jsonify({'error': 'order must be a JSON array of playlist IDs'}), 400
 
     clean_ids = []
     for item_id in order:
-        if isinstance(item_id, bool):
+        if isinstance(item_id, (bool, float)):
             return jsonify({'error': 'order entries must be integers'}), 400
         try:
             clean_ids.append(int(item_id))
@@ -722,8 +728,10 @@ def api_settings_update():
 
     if 'display_monitor' in validated:
         new_monitor = int(validated['display_monitor'])
+        dm = get_display_manager()
         if new_monitor != old_monitor:
-            get_display_manager().move_if_visible(monitor_idx=new_monitor)
+            dm.move_if_visible(monitor_idx=new_monitor)
+        dm._notify_state_change()
 
     logger.info('Settings updated: %s', list(validated.keys()))
     return jsonify({'status': 'ok'})
@@ -732,7 +740,10 @@ def api_settings_update():
 # --- API: Launch / Show / Move display -------------------------------------
 @app.route('/api/launch-display', methods=['POST'])
 def api_launch_display():
-    data = request.get_json(silent=True) or {}
+    raw_body = request.get_json(silent=True)
+    if raw_body is not None and not isinstance(raw_body, dict):
+        return jsonify({'error': 'invalid payload'}), 400
+    data = raw_body or {}
     monitor_idx = None
     if 'monitor' in data and data['monitor'] is not None:
         try:
@@ -741,9 +752,12 @@ def api_launch_display():
         except ValueError as exc:
             return jsonify({'error': f'invalid monitor: {exc}'}), 400
 
-    result, (x, y) = get_display_manager().show_on_monitor(monitor_idx=monitor_idx)
+    dm = get_display_manager()
+    result, (x, y) = dm.show_on_monitor(monitor_idx=monitor_idx)
     if result == FAILED:
         return jsonify({'error': 'failed to show or position display window'}), 500
+    if monitor_idx is not None:
+        dm._notify_state_change()
     return jsonify({'status': 'ok', 'result': result, 'x': x, 'y': y})
 
 
@@ -1001,6 +1015,7 @@ def run_application(headless=False):
         on_quit_fn=_shutdown_all,
     )
     tray_ref[0] = tray
+    dm.set_on_state_change(tray.refresh_menu)
 
     if not headless and os.name == 'nt':
         tray.start()

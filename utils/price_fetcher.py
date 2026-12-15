@@ -6,6 +6,7 @@ import threading
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import pandas as pd
 import yfinance as yf
 
 from utils.db import db_session
@@ -76,10 +77,11 @@ def extract_close_series(data, symbol):
     if getattr(col, 'ndim', 1) > 1:
         col = col.iloc[:, 0]
 
-    clean = col.dropna()
+    numeric = pd.to_numeric(col, errors='coerce')
+    clean = numeric.dropna()
     if clean.empty:
         return None
-    clean = clean[clean.map(lambda v: isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0)]
+    clean = clean[clean.map(lambda v: math.isfinite(float(v)) and float(v) > 0)]
     return clean if not clean.empty else None
 
 
@@ -92,12 +94,14 @@ def align_fx_rates(fx_close, target_index):
     if fx_close is None or getattr(fx_close, 'empty', True):
         return None
 
-    clean = fx_close.dropna()
-    clean = clean[clean.map(lambda v: isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0)]
+    numeric = pd.to_numeric(fx_close, errors='coerce')
+    clean = numeric.dropna()
+    clean = clean[clean.map(lambda v: math.isfinite(float(v)) and float(v) > 0)]
     if clean.empty:
         return None
 
-    rates = 1.0 / clean.astype(float)
+    rates = (1.0 / clean.astype(float))
+    rates = rates[~rates.index.duplicated(keep='last')]
     union_idx = rates.index.union(target_index).sort_values()
     aligned = rates.reindex(union_idx).ffill().bfill().reindex(target_index)
     if aligned.isna().any():

@@ -273,6 +273,187 @@ class TrayTests(unittest.TestCase):
             ('quit',),
         ])
 
+    def test_tray_refreshes_native_hmenu_on_actions_and_topology_changes(self):
+        fake_icon = mock.Mock()
+
+        class FakeMenuItem:
+            def __init__(self, text, action=None, **kwargs):
+                self.text = text
+                self.action = action
+                self.kwargs = kwargs
+
+        class FakeMenu:
+            SEPARATOR = object()
+
+            def __init__(self, *items):
+                self.items = items
+
+        fake_pystray = mock.Mock()
+        fake_pystray.Menu = FakeMenu
+        fake_pystray.MenuItem = FakeMenuItem
+        fake_pystray.Icon.return_value = fake_icon
+
+        tray = SignageTray(
+            port=5000,
+            get_monitors_fn=lambda: [{'index': 0, 'name': 'Primary', 'width': 1920, 'height': 1080, 'is_primary': True}],
+            get_active_monitor_fn=lambda: 0,
+            on_move_monitor_fn=lambda _idx: None,
+            on_toggle_display_fn=lambda: None,
+            is_display_visible_fn=lambda: True,
+            on_identify_fn=lambda: None,
+            on_quit_fn=lambda: None,
+        )
+        self.assertTrue(tray.start(pystray_mod=fake_pystray))
+        tray._thread.join(timeout=2.0)
+
+        tray.move_to_monitor(0)
+        tray.toggle_display()
+        self.assertEqual(fake_icon.update_menu.call_count, 2)
+
+        # Also wire to DisplayManager topology watcher
+        current_monitors = [[{'index': 0, 'name': 'Primary', 'device_name': 'D1', 'width': 1920, 'height': 1080, 'x': 0, 'y': 0, 'is_primary': True}]]
+        win = FakeWebViewWindow(form=FakeWinFormsForm(hwnd=5555, invoke_required=False))
+        dm = DisplayManager(
+            port=5000,
+            storage_dir='/tmp/webview-test',
+            get_monitor_idx_fn=lambda: 0,
+            get_monitors_fn=lambda: current_monitors[0],
+            place_window_fn=lambda *a: True,
+            get_window_rect_fn=lambda _h: (0, 0, 1920, 1080),
+            on_state_change_fn=tray.refresh_menu,
+        )
+        dm._window = win
+        dm._native_form = win.native
+        dm._visible = False
+        dm._last_topology = ()
+
+        # HDMI monitor plugged in even while display hidden -> triggers tray.refresh_menu()
+        dm.check_display_placement_once()
+        self.assertEqual(fake_icon.update_menu.call_count, 3)
+
+
+class IdentifyAndGuiLoopTests(unittest.TestCase):
+    def test_identify_win32_sets_64bit_prototypes_and_per_run_destroy_lifecycle(self):
+        from utils import monitors as mon_mod
+
+        # Reset module identify state cleanly for test
+        mon_mod._identify_class_registered = False
+        mon_mod._active_identify_runs.clear()
+        mon_mod._identify_window_data.clear()
+
+        user32 = mock.Mock()
+        gdi32 = mock.Mock()
+        kernel32 = mock.Mock()
+        kernel32.GetModuleHandleW.return_value = 0x00007FF700000000
+        user32.RegisterClassExW.return_value = 1
+
+        next_hwnd = [0x0000000100001000]
+        created_hwnds = []
+        captured_wndproc = []
+
+        def fake_register(wc_ptr):
+            captured_wndproc.append(wc_ptr._obj.lpfnWndProc)
+            return 1
+
+        def fake_create(*_args):
+            h = next_hwnd[0]
+            next_hwnd[0] += 0x100
+            created_hwnds.append(h)
+            return h
+
+        user32.RegisterClassExW.side_effect = fake_register
+        user32.CreateWindowExW.side_effect = fake_create
+        user32.GetMessageW.return_value = 0  # exit loop immediately after setup
+
+        monitors = [
+            {'index': 0, 'name': 'Primary', 'width': 1920, 'height': 1080, 'x': 0, 'y': 0, 'is_primary': True},
+            {'index': 1, 'name': 'TV', 'width': 1920, 'height': 1080, 'x': 1920, 'y': 0, 'is_primary': False},
+        ]
+
+        # Simulate a second run closing the first run: ensure PostQuitMessage only fires
+        # after ALL windows belonging to that run are destroyed.
+        def fake_get_message(_msg_ptr, _hwnd, _fmin, _fmax):
+            wndproc = captured_wndproc[0]
+            # Simulate second run posting WM_CLOSE to both windows
+            mon_mod._close_active_identify_overlays_win32(user32)
+            self.assertEqual(user32.PostMessageW.call_count, 2)
+            # Destroy window 1 -> still 1 remaining, must NOT quit yet
+            wndproc(created_hwnds[0], mon_mod.WM_DESTROY, 0, 0)
+            self.assertEqual(user32.PostQuitMessage.call_count, 0)
+            # Destroy window 2 -> 0 remaining, MUST quit now
+            wndproc(created_hwnds[1], mon_mod.WM_DESTROY, 0, 0)
+            self.assertEqual(user32.PostQuitMessage.call_count, 1)
+            return 0
+
+        user32.GetMessageW.side_effect = fake_get_message
+
+        mon_mod._run_identify_overlays_win32(monitors, 1.0, user32=user32, gdi32=gdi32, kernel32=kernel32)
+
+        # Verify explicit 64-bit argtypes/restype were declared on key Win32/GDI functions
+        self.assertIsNotNone(kernel32.GetModuleHandleW.restype)
+        self.assertIsNotNone(user32.CreateWindowExW.restype)
+        self.assertIsNotNone(gdi32.CreateSolidBrush.restype)
+        self.assertIsNotNone(gdi32.CreateFontW.restype)
+        self.assertIsNotNone(gdi32.SelectObject.restype)
+        self.assertEqual(len(mon_mod._active_identify_runs), 0)
+        self.assertEqual(len(mon_mod._identify_window_data), 0)
+
+    def test_run_gui_loop_waits_for_native_form_and_falls_back_on_webview_error(self):
+        import tempfile
+        import threading
+        import time
+
+        form = FakeWinFormsForm(hwnd=9191, invoke_required=True)
+
+        class DelayedNativeWindow(FakeWebViewWindow):
+            def __init__(self):
+                super().__init__(form=None)
+                self.native = None  # simulates BrowserForm not yet created when func() starts
+                self.events = mock.Mock()
+                self.events.closing = mock.MagicMock()
+
+        win = DelayedNativeWindow()
+        placements = []
+
+        class FakeWebviewMod:
+            def create_window(self, **_kwargs):
+                return win
+
+            def start(self, func=None, **_kwargs):
+                # Populate win.native asynchronously after 50ms to exercise _wait_for_native_form
+                def _populate():
+                    time.sleep(0.05)
+                    win.native = form
+                threading.Thread(target=_populate, daemon=True).start()
+                func()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dm = DisplayManager(
+                port=5000,
+                storage_dir=tmp,
+                get_monitor_idx_fn=lambda: 0,
+                get_monitors_fn=lambda: DisplayManagerTests.MONITORS_ONE,
+                place_window_fn=lambda hwnd, x, y, w, h: placements.append((hwnd, x, y, w, h)) or True,
+            )
+            ok = dm.run_gui_loop(auto_launch=True, webview_mod=FakeWebviewMod())
+            dm.stop_watcher()
+            self.assertTrue(ok)
+            self.assertEqual(placements[-1], (9191, 0, 0, 2560, 1440))
+            self.assertGreater(form.invoke_calls, 0, 'Placement must marshal via form.Invoke once native form is ready')
+
+            # Failure fallback when WebView2 Runtime raises
+            failing_webview = mock.Mock()
+            failing_webview.create_window.return_value = DelayedNativeWindow()
+            failing_webview.start.side_effect = RuntimeError('WebView2 runtime missing')
+            dm2 = DisplayManager(
+                port=5000,
+                storage_dir=tmp,
+                get_monitor_idx_fn=lambda: 0,
+                get_monitors_fn=lambda: DisplayManagerTests.MONITORS_ONE,
+            )
+            self.assertFalse(dm2.run_gui_loop(auto_launch=True, webview_mod=failing_webview))
+            self.assertFalse(dm2.is_gui_active)
+
 
 if __name__ == '__main__':
     unittest.main()

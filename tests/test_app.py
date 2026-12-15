@@ -89,6 +89,7 @@ class SignageAppTests(unittest.TestCase):
             {'update_interval': '0'},
             {'update_interval': '61'},
             {'update_interval': 'abc'},
+            {'update_interval': 3.9},
             {'chart_frequency': '0'},
             {'chart_duration': '2'},
             {'image_duration': '999'},
@@ -100,6 +101,11 @@ class SignageAppTests(unittest.TestCase):
         for payload in bad_payloads:
             resp = self.client.post('/api/settings', json=payload)
             self.assertEqual(resp.status_code, 400, f'Expected 400 for {payload!r}')
+
+    def test_non_dict_json_payloads_return_400_not_500(self):
+        for route in ('/api/playlist/add', '/api/playlist/remove', '/api/playlist/reorder', '/api/launch-display'):
+            resp = self.client.post(route, json=['not', 'a', 'dict'])
+            self.assertEqual(resp.status_code, 400, f'Expected 400 on {route}')
 
     def test_settings_validation_accepts_valid_strings_bools_and_empty_charts(self):
         resp = self.client.post('/api/settings', json={

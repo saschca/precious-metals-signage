@@ -178,6 +178,27 @@ class PriceFetcherTests(unittest.TestCase):
 
         self.assertFalse(overlap, 'yfinance.download calls overlapped without holding yfinance_lock')
 
+    def test_extract_close_and_align_fx_handle_numpy_dtypes_and_duplicate_timestamps(self):
+        import numpy as np
+
+        idx = pd.to_datetime(['2026-12-14 00:00', '2026-12-14 00:00', '2026-12-15 00:00'])
+        df = _make_multiindex_df(idx, {
+            ('GC=F', 'Close'): np.array([2600, 2610, 2650], dtype=np.int64),
+            ('CADUSD=X', 'Close'): np.array([0.80, 0.75, 0.50], dtype=np.float32),
+        })
+
+        metal = price_fetcher.extract_close_series(df, 'GC=F')
+        fx = price_fetcher.extract_close_series(df, 'CADUSD=X')
+        self.assertIsNotNone(metal)
+        self.assertIsNotNone(fx)
+        self.assertEqual(len(metal), 3)
+
+        target_idx = pd.to_datetime(['2026-12-14 05:00', '2026-12-15 05:00'])
+        aligned = price_fetcher.align_fx_rates(fx, target_idx)
+        self.assertIsNotNone(aligned)
+        self.assertAlmostEqual(float(aligned.iloc[0]), 1.0 / 0.75, places=4)
+        self.assertAlmostEqual(float(aligned.iloc[1]), 1.0 / 0.50, places=4)
+
 
 if __name__ == '__main__':
     unittest.main()
