@@ -22,6 +22,10 @@ MOVED = 'moved'
 HEADLESS = 'headless'
 FAILED = 'failed'
 
+# WinForms CloseReason names for which the display window must really close
+# (instead of hiding) so Windows can shut down / log off or end the task.
+SESSION_END_CLOSE_REASONS = frozenset({'WindowsShutDown', 'TaskManagerClosing'})
+
 
 class DisplayManager:
     """Manages the single native WebView2 display window, monitor switching, and HDMI recovery."""
@@ -253,6 +257,45 @@ class DisplayManager:
         self.hide()
         return False
 
+    def _on_native_form_closing(self, _sender, args):
+        """WinForms FormClosing handler that lets Windows shutdown/logoff close the window.
+
+        pywebview's own FormClosing handler runs first and cancels the close
+        whenever _on_closing returns False (Alt+F4 -> hide). Its closing event
+        does not expose why the form is closing, so without this handler
+        WM_QUERYENDSESSION is cancelled too and the app blocks Windows shutdown
+        ("This app is preventing you from shutting down"). Handlers run in
+        subscription order, so this one sees pywebview's decision and overrides
+        it for session end and Task Manager.
+        """
+        try:
+            reason = str(args.CloseReason)
+        except Exception:
+            return
+        if reason not in SESSION_END_CLOSE_REASONS:
+            return
+        logger.info('Display window closing for %s — allowing exit', reason)
+        with self._lock:
+            self._quitting = True
+        try:
+            args.Cancel = False
+        except Exception as e:
+            logger.warning('Could not un-cancel display close during %s: %s', reason, e)
+
+    def _attach_session_end_handler(self, form):
+        if form is None:
+            return False
+
+        def _attach():
+            form.FormClosing += self._on_native_form_closing
+            return True
+
+        try:
+            return bool(self._run_on_ui_thread(_attach))
+        except Exception as e:
+            logger.warning('Could not attach Windows shutdown handler to display window: %s', e)
+            return False
+
     def identify_monitors(self, monitors=None):
         """Show native per-monitor Identify overlays. Returns count or None if detection failed."""
         if monitors is None:
@@ -414,7 +457,8 @@ class DisplayManager:
 
         def _on_webview_started():
             # Wait until pywebview's WinForms BrowserForm is actually created before placing.
-            self._wait_for_native_form(timeout=5.0)
+            form = self._wait_for_native_form(timeout=5.0)
+            self._attach_session_end_handler(form)
             if auto_launch:
                 self.show_on_monitor(monitor_idx=self._get_monitor_idx_fn())
             self.start_watcher()

@@ -140,6 +140,19 @@ class SignageTray:
         Menu = pystray_mod.Menu
         MenuItem = pystray_mod.MenuItem
 
+        # pystray inspects co_argcount and raises ValueError for actions with more
+        # than two parameters, defaulted ones included, so bind the target index
+        # in a closure instead of a `target=idx` default argument.
+        def _move_action(target):
+            def _action(_icon, _item):
+                self.move_to_monitor(target)
+            return _action
+
+        def _checked(target):
+            def _is_checked(_item):
+                return self._get_active_monitor_fn() == target
+            return _is_checked
+
         def _monitor_submenu_items():
             spec = self.build_menu_spec()['move_display']['monitors']
             if not spec:
@@ -150,8 +163,8 @@ class SignageTray:
                 items.append(
                     MenuItem(
                         entry['label'],
-                        lambda _ic, _it, target=idx: self.move_to_monitor(target),
-                        checked=lambda _it, target=idx: self._get_active_monitor_fn() == target,
+                        _move_action(idx),
+                        checked=_checked(idx),
                         radio=True,
                     )
                 )

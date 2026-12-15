@@ -287,6 +287,24 @@ def get_monitor_list():
         return None
 
 
+_last_target_log_key = None
+_target_log_lock = threading.Lock()
+
+
+def _log_display_target(key, level, msg, *args):
+    """Log a display-target decision at `level` only when it differs from the last one.
+
+    The HDMI watcher resolves the target every few seconds; logging each repeat at
+    INFO would flood signage.log and push real errors out of the admin log view.
+    Repeats are logged at DEBUG instead.
+    """
+    global _last_target_log_key
+    with _target_log_lock:
+        repeat = key == _last_target_log_key
+        _last_target_log_key = key
+    logger.log(logging.DEBUG if repeat else level, msg, *args)
+
+
 def resolve_display_position(monitor_idx, monitors=_UNSET):
     """Return (x, y, width, height) for the selected monitor index.
 
@@ -298,15 +316,19 @@ def resolve_display_position(monitor_idx, monitors=_UNSET):
         monitors = get_monitor_list()
 
     if not monitors:
-        logger.warning(
+        _log_display_target(
+            ('unavailable',),
+            logging.WARNING,
             'Monitor detection unavailable — targeting 0,0 on the primary screen. '
-            'Select the correct monitor in the admin panel.'
+            'Select the correct monitor in the admin panel.',
         )
         return 0, 0, None, None
 
     if not isinstance(monitor_idx, int) or not (0 <= monitor_idx < len(monitors)):
         m = monitors[0]
-        logger.warning(
+        _log_display_target(
+            ('fallback', monitor_idx, len(monitors), m['x'], m['y'], m['width'], m['height']),
+            logging.WARNING,
             'Saved monitor index %s is out of range (%s monitor(s) detected) — '
             'falling back to Monitor 1 (%s) at %s,%s',
             monitor_idx, len(monitors), m['name'], m['x'], m['y'],
@@ -314,7 +336,9 @@ def resolve_display_position(monitor_idx, monitors=_UNSET):
         return m['x'], m['y'], m['width'], m['height']
 
     m = monitors[monitor_idx]
-    logger.info(
+    _log_display_target(
+        ('target', monitor_idx, m['x'], m['y'], m['width'], m['height']),
+        logging.INFO,
         'Display target: Monitor %s (%s) at %s,%s size %sx%s',
         monitor_idx + 1, m['name'], m['x'], m['y'], m['width'], m['height'],
     )

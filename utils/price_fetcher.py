@@ -3,7 +3,7 @@
 import logging
 import math
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
@@ -34,8 +34,15 @@ _last_known_usd_eur = None
 
 try:
     _MARKET_TZ = ZoneInfo('America/New_York')
+    _HAS_MARKET_TZ = True
 except ZoneInfoNotFoundError:
     _MARKET_TZ = timezone.utc
+    _HAS_MARKET_TZ = False
+
+# COMEX/Globex metals futures reopen at 18:00 US/Eastern, and Yahoo dates that
+# evening session as the NEXT trading day (the daily bar for day D opens at
+# 18:00 ET on D-1). Intraday ticks at or after this hour belong to tomorrow's bar.
+FUTURES_SESSION_ROLL_HOUR = 18
 
 
 def get_failure_status():
@@ -45,9 +52,18 @@ def get_failure_status():
 
 
 def _to_market_date(ts):
-    """Normalize a pandas Timestamp / datetime to a COMEX (US/Eastern) calendar date."""
+    """Normalize a pandas Timestamp / datetime to the COMEX trading date it belongs to.
+
+    Timezone-aware intraday timestamps from 18:00 US/Eastern onward roll to the
+    next calendar day, matching how Yahoo dates futures daily bars. Naive
+    timestamps (Yahoo daily bars) are already trading dates.
+    """
     if getattr(ts, 'tzinfo', None) is not None:
-        return ts.astimezone(_MARKET_TZ).date()
+        local = ts.astimezone(_MARKET_TZ)
+        trading_date = local.date()
+        if _HAS_MARKET_TZ and local.hour >= FUTURES_SESSION_ROLL_HOUR:
+            trading_date += timedelta(days=1)
+        return trading_date
     return ts.date()
 
 

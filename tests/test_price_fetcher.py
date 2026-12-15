@@ -73,6 +73,39 @@ class PriceFetcherTests(unittest.TestCase):
         conn.close()
         self.assertRegex(fetched_at, r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
 
+    def test_evening_session_after_6pm_et_compares_against_todays_settle(self):
+        # Monday 2026-12-14 19:30 ET (= Tue 00:30 UTC): Globex reopened at 18:00 ET and Yahoo
+        # dates this session as Tuesday. Previous close must be Monday's settle (2600),
+        # not Friday's (2550), so the change is +40, not +90.
+        intraday_idx = pd.to_datetime([
+            '2026-12-14 20:00:00+00:00',   # Mon 15:00 ET, regular session
+            '2026-12-15 00:30:00+00:00',   # Mon 19:30 ET, evening session (Tuesday's bar)
+        ])
+        intraday_df = _make_multiindex_df(intraday_idx, {
+            ('GC=F', 'Close'): [2598.0, 2640.0],
+            ('CADUSD=X', 'Close'): [0.74, 0.74],
+            ('EURUSD=X', 'Close'): [1.08, 1.08],
+        })
+        daily_idx = pd.to_datetime(['2026-12-11', '2026-12-14', '2026-12-15'])
+        daily_df = _make_multiindex_df(daily_idx, {
+            ('GC=F', 'Close'): [2550.0, 2600.0, 2640.0],
+            ('CADUSD=X', 'Close'): [0.74, 0.74, 0.74],
+            ('EURUSD=X', 'Close'): [1.08, 1.08, 1.08],
+        })
+
+        with mock.patch.object(price_fetcher.yf, 'download', side_effect=[intraday_df, daily_df]):
+            results = price_fetcher.fetch_and_store(self.db_path)
+
+        self.assertIsNotNone(results)
+        self.assertEqual(results[0]['change_usd'], 40.0)
+
+    def test_market_date_rolls_at_6pm_eastern_only_for_intraday_timestamps(self):
+        md = price_fetcher._to_market_date
+        self.assertEqual(str(md(pd.Timestamp('2026-12-14 21:59:00+00:00'))), '2026-12-14')  # 16:59 ET
+        self.assertEqual(str(md(pd.Timestamp('2026-12-14 23:00:00+00:00'))), '2026-12-15')  # 18:00 ET
+        self.assertEqual(str(md(pd.Timestamp('2026-12-13 23:30:00+00:00'))), '2026-12-14')  # Sun 18:30 ET -> Mon
+        self.assertEqual(str(md(pd.Timestamp('2026-12-14'))), '2026-12-14')  # naive daily bar unchanged
+
     def test_weekend_empty_intraday_falls_back_to_daily_bars_for_metals_and_fx(self):
         empty_df = pd.DataFrame()
         daily_idx = pd.to_datetime(['2026-12-11', '2026-12-12'])

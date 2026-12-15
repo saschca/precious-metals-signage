@@ -15,6 +15,56 @@ from utils.monitors import (
 from utils.tray import SignageTray, create_tray_icon_image
 
 
+try:  # pystray is a Windows-only requirement; use it when present for a contract test
+    from pystray._base import Menu as _RealMenu, MenuItem as _RealMenuItem
+    _REAL_PYSTRAY_MENU = (_RealMenuItem, _RealMenu)
+except Exception:
+    _REAL_PYSTRAY_MENU = None
+
+
+def _strict_fake_pystray():
+    """Fake pystray module that enforces pystray 0.19's callback arity rules.
+
+    pystray's MenuItem raises ValueError when an action has more than two
+    positional parameters (defaulted ones included), and Menu evaluates a single
+    callable argument lazily as the item source.
+    """
+
+    def _argcount(fn):
+        code = getattr(fn, '__code__', None)
+        if code is None:
+            return 0
+        return code.co_argcount - (1 if hasattr(fn, '__self__') else 0)
+
+    class FakeMenuItem:
+        def __init__(self, text, action=None, **kwargs):
+            if callable(action) and not isinstance(action, FakeMenu) and _argcount(action) > 2:
+                raise ValueError(action)
+            checked = kwargs.get('checked')
+            if callable(checked) and _argcount(checked) > 1:
+                raise ValueError(checked)
+            self.text = text
+            self.action = action
+            self.kwargs = kwargs
+
+    class FakeMenu:
+        SEPARATOR = object()
+
+        def __init__(self, *items):
+            self._items = items
+
+        @property
+        def items(self):
+            if len(self._items) == 1 and callable(self._items[0]) and not isinstance(self._items[0], FakeMenuItem):
+                return self._items[0]()
+            return self._items
+
+    fake = mock.Mock()
+    fake.Menu = FakeMenu
+    fake.MenuItem = FakeMenuItem
+    return fake
+
+
 class FakeHandle:
     def __init__(self, value):
         self._value = value
@@ -98,6 +148,31 @@ class MonitorUtilsTests(unittest.TestCase):
         flags = user32.SetWindowPos.call_args[0][6]
         self.assertTrue(flags & SWP_NOSIZE)
 
+    def test_resolve_display_position_logs_repeats_at_debug_only(self):
+        from utils import monitors as monitors_mod
+
+        mons = sort_and_index_monitors([
+            {'name': 'Main', 'device_name': 'D1', 'x': 0, 'y': 0, 'width': 1920, 'height': 1080, 'is_primary': True},
+            {'name': 'TV', 'device_name': 'D2', 'x': 1920, 'y': 0, 'width': 1920, 'height': 1080, 'is_primary': False},
+        ])
+        monitors_mod._last_target_log_key = None
+        logger = monitors_mod.logger
+        old_level = logger.level
+        logger.setLevel('DEBUG')
+        try:
+            with self.assertLogs(logger, level='DEBUG') as cm:
+                for _ in range(10):  # HDMI watcher: same target every tick
+                    monitors_mod.resolve_display_position(1, monitors=mons)
+                monitors_mod.resolve_display_position(0, monitors=mons)       # target changed
+                monitors_mod.resolve_display_position(1, monitors=mons[:1])  # TV off -> fallback warning
+                monitors_mod.resolve_display_position(1, monitors=mons[:1])  # repeat fallback
+        finally:
+            logger.setLevel(old_level)
+
+        levels = [r.levelname for r in cm.records]
+        self.assertEqual(levels[:10], ['INFO'] + ['DEBUG'] * 9)
+        self.assertEqual(levels[10:], ['INFO', 'WARNING', 'DEBUG'])
+
     def test_compute_identify_overlay_rect_centers_on_monitor(self):
         m = {'x': -1920, 'y': 100, 'width': 1920, 'height': 1080}
         ox, oy, ow, oh = compute_identify_overlay_rect(m)
@@ -167,6 +242,46 @@ class DisplayManagerTests(unittest.TestCase):
         # Shutdown destroys window cleanly
         dm.shutdown()
         self.assertEqual(win.destroy_calls, 1)
+
+    def test_windows_shutdown_overrides_pywebview_close_cancel(self):
+        class FakeEvent:
+            def __init__(self):
+                self.handlers = []
+
+            def __iadd__(self, handler):
+                self.handlers.append(handler)
+                return self
+
+        class FakeCloseArgs:
+            def __init__(self, reason):
+                self.CloseReason = reason  # str() of a pythonnet enum is its member name
+                self.Cancel = True  # pywebview's handler already cancelled (Alt+F4 -> hide)
+
+        form = FakeWinFormsForm(hwnd=1, invoke_required=True)
+        form.FormClosing = FakeEvent()
+        dm = DisplayManager(port=5000, storage_dir='/tmp/webview-test', get_monitor_idx_fn=lambda: 1,
+                            get_monitors_fn=lambda: self.MONITORS_TWO)
+        dm._window = FakeWebViewWindow(form=form)
+        dm._native_form = form
+
+        self.assertTrue(dm._attach_session_end_handler(form))
+        self.assertEqual(form.FormClosing.handlers, [dm._on_native_form_closing])
+
+        user_close = FakeCloseArgs('UserClosing')
+        dm._on_native_form_closing(form, user_close)
+        self.assertTrue(user_close.Cancel, 'Alt+F4 must still only hide the display')
+        self.assertFalse(dm._quitting)
+
+        for reason in ('WindowsShutDown', 'TaskManagerClosing'):
+            args = FakeCloseArgs(reason)
+            dm._on_native_form_closing(form, args)
+            self.assertFalse(args.Cancel, f'{reason} must be allowed to close the window')
+        self.assertTrue(dm._quitting)
+        self.assertTrue(dm._on_closing(), 'later closing events pass through once quitting')
+
+        # A form without FormClosing (non-WinForms backend) is tolerated
+        self.assertFalse(dm._attach_session_end_handler(FakeWinFormsForm(invoke_required=False)))
+        self.assertFalse(dm._attach_session_end_handler(None))
 
     def test_hdmi_reconnect_and_geometry_drift_recovery(self):
         placements = []
@@ -273,24 +388,65 @@ class TrayTests(unittest.TestCase):
             ('quit',),
         ])
 
+    def test_tray_menu_callbacks_meet_pystray_arity_contract(self):
+        """Every action takes <= 2 positional params and checked takes 1, as pystray requires."""
+        moves = []
+        fake_pystray = _strict_fake_pystray()
+        tray = SignageTray(
+            port=5000,
+            get_monitors_fn=lambda: [
+                {'index': 0, 'name': 'Main', 'width': 1920, 'height': 1080, 'is_primary': True},
+                {'index': 1, 'name': 'TV', 'width': 1920, 'height': 1080, 'is_primary': False},
+            ],
+            get_active_monitor_fn=lambda: 1,
+            on_move_monitor_fn=moves.append,
+            on_toggle_display_fn=lambda: None,
+            is_display_visible_fn=lambda: True,
+            on_identify_fn=lambda: None,
+            on_quit_fn=lambda: None,
+        )
+        menu = tray._build_pystray_menu(fake_pystray)
+        move_submenu = [i for i in menu.items if getattr(i, 'text', None) == 'Move Display'][0].action
+        monitor_items = list(move_submenu.items)  # evaluates the lazy submenu like pystray does
+        self.assertEqual(len(monitor_items), 2)
+
+        monitor_items[0].action(None, None)
+        self.assertEqual(moves, [0])
+        self.assertFalse(monitor_items[0].kwargs['checked'](None))
+        self.assertTrue(monitor_items[1].kwargs['checked'](None))
+
+    @unittest.skipUnless(_REAL_PYSTRAY_MENU is not None, 'pystray is not installed')
+    def test_tray_menu_builds_with_real_pystray_menu_items(self):
+        moves = []
+        MenuItem, Menu = _REAL_PYSTRAY_MENU
+        real = mock.Mock()
+        real.MenuItem = MenuItem
+        real.Menu = Menu
+        tray = SignageTray(
+            port=5000,
+            get_monitors_fn=lambda: [
+                {'index': 0, 'name': 'Main', 'width': 1920, 'height': 1080, 'is_primary': True},
+                {'index': 1, 'name': 'TV', 'width': 1920, 'height': 1080, 'is_primary': False},
+            ],
+            get_active_monitor_fn=lambda: 1,
+            on_move_monitor_fn=moves.append,
+            on_toggle_display_fn=lambda: None,
+            is_display_visible_fn=lambda: True,
+            on_identify_fn=lambda: None,
+            on_quit_fn=lambda: None,
+        )
+        menu = tray._build_pystray_menu(real)
+        move_item = [i for i in menu.items if getattr(i, 'text', None) == 'Move Display'][0]
+        monitor_items = list(move_item.submenu.items)
+        self.assertEqual(len(monitor_items), 2)
+        monitor_items[1](None)  # pystray calls MenuItem(icon) on click
+        self.assertEqual(moves, [1])
+        self.assertTrue(monitor_items[1].checked)
+
     def test_tray_refreshes_native_hmenu_on_actions_and_topology_changes(self):
         fake_icon = mock.Mock()
 
-        class FakeMenuItem:
-            def __init__(self, text, action=None, **kwargs):
-                self.text = text
-                self.action = action
-                self.kwargs = kwargs
-
-        class FakeMenu:
-            SEPARATOR = object()
-
-            def __init__(self, *items):
-                self.items = items
-
-        fake_pystray = mock.Mock()
-        fake_pystray.Menu = FakeMenu
-        fake_pystray.MenuItem = FakeMenuItem
+        fake_pystray = _strict_fake_pystray()
         fake_pystray.Icon.return_value = fake_icon
 
         tray = SignageTray(
