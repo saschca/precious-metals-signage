@@ -15,7 +15,7 @@ DAILY USE:
 2. The scheduled task starts the app after 20 seconds
 3. The borderless WebView2 display opens on the selected monitor and starts playing
 4. Use the system tray icon to Open Admin, Move Display, Identify Monitors, or Quit
-5. Use http://localhost:5000/admin from any browser on your network to manage media and settings
+5. Open http://localhost:5000/admin on this PC (or http://<PC-IP>:5000/admin from any other device on your network) to manage media and settings
 
 ADDING NEW MEDIA:
 1. Copy .mp4, .webm, .mov, .jpg, .png, .webp, or .gif files into the /videos/ folder
