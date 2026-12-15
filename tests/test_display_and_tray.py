@@ -255,29 +255,67 @@ class DisplayManagerTests(unittest.TestCase):
         class FakeCloseArgs:
             def __init__(self, reason):
                 self.CloseReason = reason  # str() of a pythonnet enum is its member name
-                self.Cancel = True  # pywebview's handler already cancelled (Alt+F4 -> hide)
+                self.Cancel = False
 
-        form = FakeWinFormsForm(hwnd=1, invoke_required=True)
-        form.FormClosing = FakeEvent()
+        class QueueingForm(FakeWinFormsForm):
+            """WinForms form whose BeginInvoke queues work until the current message finishes."""
+
+            def __init__(self):
+                super().__init__(hwnd=1, invoke_required=False)
+                self.FormClosing = FakeEvent()
+                self.queued = []
+
+            def BeginInvoke(self, fn):
+                self.queued.append(fn)
+
+            def pump(self):
+                while self.queued:
+                    self.queued.pop(0)()
+
+        form = QueueingForm()
+        win = FakeWebViewWindow(form=form)
         dm = DisplayManager(port=5000, storage_dir='/tmp/webview-test', get_monitor_idx_fn=lambda: 1,
-                            get_monitors_fn=lambda: self.MONITORS_TWO)
-        dm._window = FakeWebViewWindow(form=form)
+                            get_monitors_fn=lambda: self.MONITORS_TWO, place_window_fn=lambda *a: True)
+        dm._window = win
         dm._native_form = form
+        dm._visible = True
 
         self.assertTrue(dm._attach_session_end_handler(form))
         self.assertEqual(form.FormClosing.handlers, [dm._on_native_form_closing])
 
-        user_close = FakeCloseArgs('UserClosing')
-        dm._on_native_form_closing(form, user_close)
+        def close_window(reason):
+            """Simulate WinForms: pywebview's FormClosing handler first, then ours, then the message loop."""
+            args = FakeCloseArgs(reason)
+            if dm._on_closing() is False:  # pywebview: closing handler returned False -> Cancel
+                args.Cancel = True
+            for handler in form.FormClosing.handlers:
+                handler(form, args)
+            form.pump()
+            return args
+
+        # Alt+F4: cancelled and hidden, after the handlers ran
+        user_close = close_window('UserClosing')
         self.assertTrue(user_close.Cancel, 'Alt+F4 must still only hide the display')
+        self.assertEqual(win.hide_calls, 1)
+        self.assertFalse(dm.is_visible)
+
+        dm.show_on_monitor()
+        self.assertTrue(dm.is_visible)
+
+        # Shutdown *query*: close not cancelled, display not hidden, no permanent quitting state
+        query = close_window('WindowsShutDown')
+        self.assertFalse(query.Cancel, 'WindowsShutDown must not be cancelled')
+        self.assertEqual(win.hide_calls, 1, 'shutdown query must not blank the display')
+        self.assertTrue(dm.is_visible)
         self.assertFalse(dm._quitting)
 
-        for reason in ('WindowsShutDown', 'TaskManagerClosing'):
-            args = FakeCloseArgs(reason)
-            dm._on_native_form_closing(form, args)
-            self.assertFalse(args.Cancel, f'{reason} must be allowed to close the window')
-        self.assertTrue(dm._quitting)
-        self.assertTrue(dm._on_closing(), 'later closing events pass through once quitting')
+        # Another app vetoed the shutdown and we keep running: Alt+F4 still only hides
+        again = close_window('UserClosing')
+        self.assertTrue(again.Cancel)
+        self.assertEqual(win.hide_calls, 2)
+
+        tm = close_window('TaskManagerClosing')
+        self.assertFalse(tm.Cancel, 'Task Manager End task must be allowed to close the window')
 
         # A form without FormClosing (non-WinForms backend) is tolerated
         self.assertFalse(dm._attach_session_end_handler(FakeWinFormsForm(invoke_required=False)))

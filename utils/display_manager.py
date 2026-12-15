@@ -57,6 +57,7 @@ class DisplayManager:
         self._native_form = None
         self._visible = False
         self._quitting = False
+        self._hide_requested = False
         self._last_topology = None
         self._watcher_stop = threading.Event()
         self._watcher_thread = None
@@ -249,13 +250,46 @@ class DisplayManager:
         return hidden
 
     def _on_closing(self):
-        """Intercept manual close (e.g. Alt+F4): hide instead of killing the server/tray."""
+        """Intercept manual close (e.g. Alt+F4): hide instead of killing the server/tray.
+
+        The hide is deferred onto the UI thread's message queue (BeginInvoke) so it
+        runs only after every FormClosing handler has seen this close. That lets
+        _on_native_form_closing withdraw it when Windows is merely *asking* to end
+        the session; if the user then cancels the shutdown, the display keeps playing.
+        """
         with self._lock:
             if self._quitting:
                 return True
+            self._hide_requested = True
         logger.info('Display window close intercepted — hiding display (use tray Quit to exit)')
-        self.hide()
+        if not self._defer_on_ui_thread(self._run_requested_hide):
+            self._run_requested_hide()
         return False
+
+    def _run_requested_hide(self):
+        with self._lock:
+            if not self._hide_requested:
+                return
+            self._hide_requested = False
+        self.hide()
+
+    def _defer_on_ui_thread(self, fn):
+        """Queue fn on the WinForms UI thread to run after the current message. False if unavailable."""
+        form = self._resolve_native_form()
+        begin_invoke = getattr(form, 'BeginInvoke', None) if form is not None else None
+        if not callable(begin_invoke):
+            return False
+        try:
+            import System  # pythonnet .NET namespace on Windows
+            delegate = System.Action(fn)
+        except Exception:
+            delegate = fn
+        try:
+            begin_invoke(delegate)
+            return True
+        except Exception as e:
+            logger.debug('BeginInvoke failed, running immediately: %s', e)
+            return False
 
     def _on_native_form_closing(self, _sender, args):
         """WinForms FormClosing handler that lets Windows shutdown/logoff close the window.
@@ -267,6 +301,12 @@ class DisplayManager:
         ("This app is preventing you from shutting down"). Handlers run in
         subscription order, so this one sees pywebview's decision and overrides
         it for session end and Task Manager.
+
+        WinForms raises FormClosing for WM_QUERYENDSESSION, which is only a
+        query: another app may still veto the shutdown and this process keeps
+        running. So no permanent quitting state is set here; the deferred
+        Alt+F4 hide is withdrawn and the close is simply not cancelled. A real
+        close then ends the pywebview loop and run_application shuts down.
         """
         try:
             reason = str(args.CloseReason)
@@ -274,9 +314,9 @@ class DisplayManager:
             return
         if reason not in SESSION_END_CLOSE_REASONS:
             return
-        logger.info('Display window closing for %s — allowing exit', reason)
+        logger.info('Display window closing for %s — not cancelling', reason)
         with self._lock:
-            self._quitting = True
+            self._hide_requested = False
         try:
             args.Cancel = False
         except Exception as e:
