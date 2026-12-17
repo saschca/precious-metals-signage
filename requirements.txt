@@ -1,5 +1,8 @@
 flask>=3.0
 yfinance>=0.2.36
 apscheduler>=3.10
-screeninfo>=0.8
 waitress>=3.0
+Pillow>=10.0
+pywebview>=5.0; sys_platform == "win32"
+pystray>=0.19; sys_platform == "win32"
+screeninfo>=0.8; sys_platform != "win32"

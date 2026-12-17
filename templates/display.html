@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Precious Metals Display</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='45' fill='%23FFD700' stroke='%23B8860B' stroke-width='4'/></svg>">
-    <link rel="stylesheet" href="/static/css/display.css">
+    <link rel="stylesheet" href="/static/css/display.css?v={{ app_version }}">
 </head>
 <body>
     <div id="splash">
@@ -27,7 +27,7 @@
         <div id="ticker-updated"></div>
     </div>
 
-    <script src="/static/js/display.js"></script>
-    <script async src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+    <script src="/static/vendor/chart.js/chart.umd.min.js?v={{ app_version }}"></script>
+    <script src="/static/js/display.js?v={{ app_version }}"></script>
 </body>
 </html>

@@ -3,5 +3,5 @@ title Precious Metals Digital Signage
 echo Starting Precious Metals Digital Signage...
 echo.
 
-REM The app launches one isolated display window after its health check passes.
+REM Starts the local server, Windows system tray icon, and native WebView2 display window.
 python app.py

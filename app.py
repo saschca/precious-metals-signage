@@ -3,9 +3,8 @@ import ctypes
 import json
 import logging
 import os
+import signal
 import socket
-import sqlite3
-import subprocess
 import sys
 import threading
 import time
@@ -51,29 +50,38 @@ if __name__ == '__main__' and not acquire_instance_mutex():
 from apscheduler.schedulers.background import BackgroundScheduler
 from flask import (
     Flask,
+    abort,
     jsonify,
     redirect,
     render_template,
-    render_template_string,
     request,
     send_from_directory,
     url_for,
 )
-from waitress import serve
+from waitress import create_server
+import yfinance as yf
 
-from utils.price_fetcher import fetch_and_store, get_failure_status
-from utils.system_utils import (
-    ALREADY_RUNNING, FAILED, LAUNCHED, launch_chrome_kiosk,
+from utils.db import db_session, get_db_connection, init_db as db_init
+from utils.display_manager import DisplayManager, FAILED, HEADLESS, MOVED, SHOWN
+from utils.monitors import (
+    enable_dpi_awareness,
+    get_monitor_list,
+    resolve_display_position as _resolve_monitor_position,
 )
-
-try:
-    from screeninfo import get_monitors
-except ImportError:
-    get_monitors = None
+from utils.price_fetcher import (
+    METAL_ORDER,
+    align_fx_rates,
+    extract_close_series,
+    fetch_and_store,
+    get_failure_status,
+    get_last_known_eur_rate,
+    yfinance_lock,
+)
+from utils.tray import SignageTray
 
 # Determine base directory (handles PyInstaller bundle)
-# BASE_DIR  = where the .exe lives (writable: db, config, videos, logs)
-# BUNDLE_DIR = where bundled assets live (templates, static)
+# BASE_DIR   = where the .exe lives (writable: db, config, videos, logs, webview-data)
+# BUNDLE_DIR = where bundled assets live (templates, static, VERSION)
 if getattr(sys, 'frozen', False):
     BASE_DIR = os.path.dirname(sys.executable)
     BUNDLE_DIR = sys._MEIPASS
@@ -85,16 +93,47 @@ DB_PATH = os.path.join(BASE_DIR, 'signage.db')
 CONFIG_PATH = os.path.join(BASE_DIR, 'config.json')
 VIDEOS_DIR = os.path.join(BASE_DIR, 'videos')
 LOG_PATH = os.path.join(BASE_DIR, 'signage.log')
-BROWSER_PROFILE_DIR = os.path.join(BASE_DIR, 'signage-browser-profile')
+WEBVIEW_STORAGE_DIR = os.path.join(BASE_DIR, 'webview-data')
 
 VIDEO_EXTS = {'.mp4', '.webm', '.mov'}
 IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.webp', '.gif'}
 MEDIA_EXTS = VIDEO_EXTS | IMAGE_EXTS
 
+METAL_NAMES = {'GC=F': 'Gold', 'SI=F': 'Silver', 'PL=F': 'Platinum', 'PA=F': 'Palladium'}
+
+CHART_PERIODS = {
+    '5d': {'interval': '1h', 'label': '1 Week'},
+    '1mo': {'interval': '1h', 'label': '1 Month'},
+    '1y': {'interval': '1d', 'label': '1 Year'},
+    '10y': {'interval': '1d', 'label': '10 Years'},
+}
+VALID_CURRENCIES = {'CAD', 'USD', 'EUR'}
+VALID_TICKER_MODES = {'static', 'marquee'}
+
+
+def load_app_version(bundle_dir=None, base_dir=None):
+    """Read VERSION from BUNDLE_DIR first (exact bundled .exe version), then BASE_DIR."""
+    b_dir = BUNDLE_DIR if bundle_dir is None else bundle_dir
+    w_dir = BASE_DIR if base_dir is None else base_dir
+    for directory in (b_dir, w_dir):
+        if not directory:
+            continue
+        candidate = os.path.join(directory, 'VERSION')
+        if os.path.isfile(candidate):
+            try:
+                with open(candidate, 'r', encoding='utf-8') as f:
+                    ver = f.read().strip()
+                if ver:
+                    return ver
+            except OSError:
+                pass
+    return '0.0.0'
+
+
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-handler = RotatingFileHandler(LOG_PATH, maxBytes=5 * 1024 * 1024, backupCount=3)
+handler = RotatingFileHandler(LOG_PATH, maxBytes=5 * 1024 * 1024, backupCount=3, encoding='utf-8')
 handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
 logger = logging.getLogger('signage')
 logger.setLevel(logging.INFO)
@@ -105,102 +144,213 @@ logger.addHandler(handler)
 # ---------------------------------------------------------------------------
 def load_config():
     if os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH, 'r') as f:
-            return json.load(f)
+        try:
+            with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception as e:
+            logger.warning('Failed to load config.json, using defaults: %s', e)
     return {}
+
+
+def get_flask_port(cfg=None):
+    cfg = config if cfg is None else cfg
+    raw = cfg.get('flask_port', 5000)
+    try:
+        port = int(raw)
+        if 1 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    logger.warning('Invalid flask_port %r in config.json; using default 5000', raw)
+    return 5000
+
 
 config = load_config()
 
 # ---------------------------------------------------------------------------
-# Database initialization
+# Database helpers
 # ---------------------------------------------------------------------------
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return get_db_connection(DB_PATH)
+
 
 def init_db():
-    conn = get_db()
-    cursor = conn.cursor()
+    db_init(DB_PATH)
 
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS playlist (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            filename TEXT NOT NULL,
-            display_order INTEGER NOT NULL,
-            added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            enabled BOOLEAN DEFAULT 1
+
+def get_saved_monitor_index():
+    try:
+        with db_session(DB_PATH) as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'display_monitor'").fetchone()
+        return int(row['value']) if row else 1
+    except Exception:
+        return 1
+
+
+def save_monitor_index(monitor_idx):
+    with db_session(DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('display_monitor', ?)",
+            (str(int(monitor_idx)),),
         )
-    ''')
+        conn.commit()
 
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS prices (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            metal TEXT NOT NULL,
-            price_usd REAL NOT NULL,
-            price_cad REAL NOT NULL,
-            change_dollar REAL,
-            change_percent REAL,
-            fetched_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    ''')
 
-    # Migration: add EUR and USD-change columns to prices
-    for col_def in ['price_eur REAL DEFAULT 0',
-                     'change_usd REAL DEFAULT 0',
-                     'change_eur REAL DEFAULT 0']:
+# ---------------------------------------------------------------------------
+# Validation helpers
+# ---------------------------------------------------------------------------
+def validate_media_filename(filename, videos_dir=None):
+    """Validate that filename is a flat media file inside videos_dir (no traversal).
+
+    Returns the resolved real filepath on success, or None if invalid/missing.
+    """
+    if not isinstance(filename, str) or not filename or '\x00' in filename:
+        return None
+    if '/' in filename or '\\' in filename or os.path.basename(filename) != filename:
+        return None
+    if filename in ('.', '..'):
+        return None
+
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in MEDIA_EXTS:
+        return None
+
+    base = os.path.realpath(VIDEOS_DIR if videos_dir is None else videos_dir)
+    candidate = os.path.realpath(os.path.join(base, filename))
+    try:
+        if os.path.commonpath([base, candidate]) != base:
+            return None
+    except ValueError:
+        return None
+
+    if not os.path.isfile(candidate):
+        return None
+    return candidate
+
+
+def _parse_bool_setting(value):
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ('true', 'false'):
+            return low
+    raise ValueError('must be "true" or "false"')
+
+
+def _parse_int_setting(value, min_val, max_val):
+    if isinstance(value, (bool, float)):
+        raise ValueError(f'must be an integer between {min_val} and {max_val}')
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f'must be an integer between {min_val} and {max_val}')
+    if not (min_val <= parsed <= max_val):
+        raise ValueError(f'must be between {min_val} and {max_val}')
+    return str(parsed)
+
+
+def _parse_chart_metals_setting(value):
+    if isinstance(value, str):
         try:
-            cursor.execute(f'ALTER TABLE prices ADD COLUMN {col_def}')
-        except sqlite3.OperationalError:
-            pass  # column already exists
+            obj = json.loads(value)
+        except json.JSONDecodeError:
+            raise ValueError('must be valid JSON object')
+    elif isinstance(value, dict):
+        obj = value
+    else:
+        raise ValueError('must be a JSON object')
 
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        )
-    ''')
+    if not isinstance(obj, dict):
+        raise ValueError('must be a JSON object')
 
-    # Insert default settings if they don't exist
-    defaults = {
-        'ticker_enabled': 'true',
-        'ticker_mode': 'static',
-        'update_interval': '1',
-        'chart_metals': '{"GC=F":["5d"],"SI=F":["5d"],"PL=F":["5d"],"PA=F":["5d"]}',
-        'chart_frequency': '3',
-        'chart_duration': '15',
-        'currency': 'CAD',
-        'image_duration': '10',
-        'media_muted': 'true',
-        'auto_launch_display': 'true',
-        'display_monitor': '1',
+    normalized = {}
+    for sym, periods in obj.items():
+        if sym not in METAL_NAMES:
+            raise ValueError(f'unknown metal symbol: {sym}')
+        if not isinstance(periods, list):
+            raise ValueError(f'periods for {sym} must be a list')
+        clean_periods = []
+        for p in periods:
+            if not isinstance(p, str) or p not in CHART_PERIODS:
+                raise ValueError(f'invalid chart period: {p}')
+            if p not in clean_periods:
+                clean_periods.append(p)
+        if clean_periods:
+            normalized[sym] = clean_periods
+
+    return json.dumps(normalized, separators=(',', ':'))
+
+
+def validate_settings_payload(data):
+    """Validate known settings keys; returns (validated_dict, error_message_or_None)."""
+    if not isinstance(data, dict) or not data:
+        return None, 'no data'
+
+    validators = {
+        'ticker_enabled': _parse_bool_setting,
+        'media_muted': _parse_bool_setting,
+        'auto_launch_display': _parse_bool_setting,
+        'ticker_mode': lambda v: v if isinstance(v, str) and v in VALID_TICKER_MODES else (_ for _ in ()).throw(ValueError('must be "static" or "marquee"')),
+        'currency': lambda v: v if isinstance(v, str) and v in VALID_CURRENCIES else (_ for _ in ()).throw(ValueError('must be CAD, USD, or EUR')),
+        'update_interval': lambda v: _parse_int_setting(v, 1, 60),
+        'chart_frequency': lambda v: _parse_int_setting(v, 1, 10),
+        'chart_duration': lambda v: _parse_int_setting(v, 5, 60),
+        'image_duration': lambda v: _parse_int_setting(v, 5, 60),
+        'display_monitor': lambda v: _parse_int_setting(v, 0, 32),
+        'chart_metals': _parse_chart_metals_setting,
     }
-    for key, value in defaults.items():
-        cursor.execute(
-            'INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)',
-            (key, value)
-        )
 
-    conn.commit()
-    conn.close()
-    logger.info('Database initialized')
+    validated = {}
+    for key, value in data.items():
+        if key not in validators:
+            continue
+        try:
+            validated[key] = validators[key](value)
+        except ValueError as exc:
+            return None, f'invalid {key}: {exc}'
+
+    if not validated:
+        return None, 'no valid settings keys provided'
+
+    return validated, None
+
 
 # ---------------------------------------------------------------------------
-# Flask app
+# Flask app & Display Manager
 # ---------------------------------------------------------------------------
-app = Flask(__name__,
-            template_folder=os.path.join(BUNDLE_DIR, 'templates'),
-            static_folder=os.path.join(BUNDLE_DIR, 'static'))
+app = Flask(
+    __name__,
+    template_folder=os.path.join(BUNDLE_DIR, 'templates'),
+    static_folder=os.path.join(BUNDLE_DIR, 'static'),
+)
 
-VERSION_PATH = os.path.join(BASE_DIR, 'VERSION')
-if os.path.exists(VERSION_PATH):
-    with open(VERSION_PATH, 'r') as f:
-        APP_VERSION = f.read().strip()
-else:
-    APP_VERSION = '0.0.0'
+APP_VERSION = load_app_version()
 
-# Ensure videos directory exists
+
+@app.context_processor
+def inject_app_version():
+    return {'app_version': APP_VERSION}
+
+
 os.makedirs(VIDEOS_DIR, exist_ok=True)
+
+_display_manager = None
+
+
+def get_display_manager():
+    global _display_manager
+    if _display_manager is None:
+        _display_manager = DisplayManager(
+            port=get_flask_port(),
+            storage_dir=WEBVIEW_STORAGE_DIR,
+            get_monitor_idx_fn=get_saved_monitor_index,
+            get_monitors_fn=lambda: _get_monitor_list(),
+        )
+    return _display_manager
+
 
 # ---------------------------------------------------------------------------
 # Routes
@@ -209,136 +359,156 @@ os.makedirs(VIDEOS_DIR, exist_ok=True)
 def index():
     return redirect(url_for('display'))
 
+
 @app.route('/display')
 def display():
     return render_template('display.html')
 
+
 @app.route('/admin')
 def admin():
     return render_template('admin.html')
+
 
 # --- API: Health -----------------------------------------------------------
 @app.route('/api/health')
 def api_health():
     return jsonify({'status': 'ok', 'version': APP_VERSION})
 
+
 # --- API: Playlist ---------------------------------------------------------
 @app.route('/api/playlist')
 def api_playlist():
-    conn = get_db()
-    rows = conn.execute(
-        'SELECT id, filename, display_order, enabled FROM playlist ORDER BY display_order'
-    ).fetchall()
-    conn.close()
+    with db_session(DB_PATH) as conn:
+        rows = conn.execute(
+            'SELECT id, filename, display_order, enabled FROM playlist ORDER BY display_order'
+        ).fetchall()
     result = []
     for r in rows:
         d = dict(r)
         ext = os.path.splitext(d['filename'])[1].lower()
         d['type'] = 'image' if ext in IMAGE_EXTS else 'video'
-        d['exists'] = os.path.isfile(os.path.join(VIDEOS_DIR, d['filename']))
+        d['exists'] = validate_media_filename(d['filename']) is not None
         result.append(d)
     return jsonify(result)
 
+
 @app.route('/api/playlist/add', methods=['POST'])
 def api_playlist_add():
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'invalid payload'}), 400
     filename = data.get('filename')
-    if not filename:
+    if not filename or not isinstance(filename, str):
         return jsonify({'error': 'filename is required'}), 400
 
-    # Validate the file actually exists in /videos/
-    ext = os.path.splitext(filename)[1].lower()
-    filepath = os.path.join(VIDEOS_DIR, filename)
-    if ext not in MEDIA_EXTS or not os.path.isfile(filepath):
+    if validate_media_filename(filename) is None:
         return jsonify({'error': 'file not found in videos folder'}), 404
 
-    conn = get_db()
-    # Check if already in playlist
-    exists = conn.execute('SELECT id FROM playlist WHERE filename = ?', (filename,)).fetchone()
-    if exists:
-        conn.close()
-        return jsonify({'error': 'already in playlist'}), 409
+    with db_session(DB_PATH) as conn:
+        exists = conn.execute('SELECT id FROM playlist WHERE filename = ?', (filename,)).fetchone()
+        if exists:
+            return jsonify({'error': 'already in playlist'}), 409
 
-    # Get next display_order
-    row = conn.execute('SELECT COALESCE(MAX(display_order), 0) + 1 AS next_order FROM playlist').fetchone()
-    next_order = row['next_order']
+        row = conn.execute('SELECT COALESCE(MAX(display_order), 0) + 1 AS next_order FROM playlist').fetchone()
+        next_order = row['next_order']
 
-    conn.execute('INSERT INTO playlist (filename, display_order) VALUES (?, ?)', (filename, next_order))
-    conn.commit()
-    new_id = conn.execute('SELECT last_insert_rowid() AS id').fetchone()['id']
-    conn.close()
+        cursor = conn.execute(
+            'INSERT INTO playlist (filename, display_order) VALUES (?, ?)',
+            (filename, next_order),
+        )
+        conn.commit()
+        new_id = cursor.lastrowid
 
-    logger.info(f'Added to playlist: {filename} (order={next_order})')
+    logger.info('Added to playlist: %s (order=%s)', filename, next_order)
     return jsonify({'id': new_id, 'filename': filename, 'display_order': next_order}), 201
+
 
 @app.route('/api/playlist/add-all', methods=['POST'])
 def api_playlist_add_all():
     all_files = []
     for f in sorted(os.listdir(VIDEOS_DIR)):
-        ext = os.path.splitext(f)[1].lower()
-        if ext in MEDIA_EXTS and os.path.isfile(os.path.join(VIDEOS_DIR, f)):
+        if validate_media_filename(f) is not None:
             all_files.append(f)
 
-    conn = get_db()
-    existing = {row['filename'] for row in conn.execute('SELECT filename FROM playlist').fetchall()}
-    row = conn.execute('SELECT COALESCE(MAX(display_order), 0) AS max_order FROM playlist').fetchone()
-    next_order = row['max_order'] + 1
+    with db_session(DB_PATH) as conn:
+        existing = {row['filename'] for row in conn.execute('SELECT filename FROM playlist').fetchall()}
+        row = conn.execute('SELECT COALESCE(MAX(display_order), 0) AS max_order FROM playlist').fetchone()
+        next_order = row['max_order'] + 1
 
-    added = []
-    for filename in all_files:
-        if filename not in existing:
-            conn.execute('INSERT INTO playlist (filename, display_order) VALUES (?, ?)', (filename, next_order))
-            added.append(filename)
-            next_order += 1
+        added = []
+        for filename in all_files:
+            if filename not in existing:
+                conn.execute(
+                    'INSERT INTO playlist (filename, display_order) VALUES (?, ?)',
+                    (filename, next_order),
+                )
+                added.append(filename)
+                next_order += 1
 
-    conn.commit()
-    conn.close()
+        conn.commit()
 
-    logger.info(f'Bulk added {len(added)} videos to playlist')
+    logger.info('Bulk added %s media file(s) to playlist', len(added))
     return jsonify({'added': added, 'count': len(added)}), 201
+
 
 @app.route('/api/playlist/remove', methods=['POST'])
 def api_playlist_remove():
-    data = request.get_json(silent=True) or {}
-    item_id = data.get('id')
-    if item_id is None:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'invalid payload'}), 400
+    raw_id = data.get('id')
+    if raw_id is None or isinstance(raw_id, (bool, float)):
         return jsonify({'error': 'id is required'}), 400
+    try:
+        item_id = int(raw_id)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'id must be an integer'}), 400
 
-    conn = get_db()
-    row = conn.execute('SELECT filename FROM playlist WHERE id = ?', (item_id,)).fetchone()
-    if not row:
-        conn.close()
-        return jsonify({'error': 'playlist item not found'}), 404
+    with db_session(DB_PATH) as conn:
+        row = conn.execute('SELECT filename FROM playlist WHERE id = ?', (item_id,)).fetchone()
+        if not row:
+            return jsonify({'error': 'playlist item not found'}), 404
 
-    filename = row['filename']
-    conn.execute('DELETE FROM playlist WHERE id = ?', (item_id,))
+        filename = row['filename']
+        conn.execute('DELETE FROM playlist WHERE id = ?', (item_id,))
 
-    # Re-number display_order to keep it contiguous
-    rows = conn.execute('SELECT id FROM playlist ORDER BY display_order').fetchall()
-    for i, r in enumerate(rows, start=1):
-        conn.execute('UPDATE playlist SET display_order = ? WHERE id = ?', (i, r['id']))
+        rows = conn.execute('SELECT id FROM playlist ORDER BY display_order').fetchall()
+        for i, r in enumerate(rows, start=1):
+            conn.execute('UPDATE playlist SET display_order = ? WHERE id = ?', (i, r['id']))
 
-    conn.commit()
-    conn.close()
+        conn.commit()
 
-    logger.info(f'Removed from playlist: {filename} (id={item_id})')
+    logger.info('Removed from playlist: %s (id=%s)', filename, item_id)
     return jsonify({'removed': item_id})
+
 
 @app.route('/api/playlist/reorder', methods=['POST'])
 def api_playlist_reorder():
-    data = request.get_json(silent=True) or {}
-    order = data.get('order')  # list of IDs in new order
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'invalid payload'}), 400
+    order = data.get('order')
     if not order or not isinstance(order, list):
         return jsonify({'error': 'order must be a JSON array of playlist IDs'}), 400
 
-    conn = get_db()
-    for i, item_id in enumerate(order, start=1):
-        conn.execute('UPDATE playlist SET display_order = ? WHERE id = ?', (i, item_id))
-    conn.commit()
-    conn.close()
+    clean_ids = []
+    for item_id in order:
+        if isinstance(item_id, (bool, float)):
+            return jsonify({'error': 'order entries must be integers'}), 400
+        try:
+            clean_ids.append(int(item_id))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'order entries must be integers'}), 400
 
-    logger.info(f'Playlist reordered: {order}')
-    return jsonify({'reordered': order})
+    with db_session(DB_PATH) as conn:
+        for i, item_id in enumerate(clean_ids, start=1):
+            conn.execute('UPDATE playlist SET display_order = ? WHERE id = ?', (i, item_id))
+        conn.commit()
+
+    logger.info('Playlist reordered: %s', clean_ids)
+    return jsonify({'reordered': clean_ids})
+
 
 # --- API: Videos -----------------------------------------------------------
 @app.route('/api/videos')
@@ -346,9 +516,9 @@ def api_videos():
     os.makedirs(VIDEOS_DIR, exist_ok=True)
     files = []
     for f in sorted(os.listdir(VIDEOS_DIR)):
-        ext = os.path.splitext(f)[1].lower()
-        if ext in MEDIA_EXTS:
-            filepath = os.path.join(VIDEOS_DIR, f)
+        filepath = validate_media_filename(f)
+        if filepath is not None:
+            ext = os.path.splitext(f)[1].lower()
             try:
                 files.append({
                     'filename': f,
@@ -359,25 +529,32 @@ def api_videos():
                 pass
     return jsonify(files)
 
-# --- API: Prices -----------------------------------------------------------
-METAL_NAMES = {'GC=F': 'Gold', 'SI=F': 'Silver', 'PL=F': 'Platinum', 'PA=F': 'Palladium'}
 
+# --- API: Prices -----------------------------------------------------------
 @app.route('/api/prices')
 def api_prices():
-    conn = get_db()
-    rows = conn.execute('''
-        SELECT metal, price_usd, price_cad, price_eur,
-               change_usd, change_dollar, change_eur, change_percent, fetched_at
-        FROM prices
-        WHERE fetched_at = (SELECT MAX(fetched_at) FROM prices)
-    ''').fetchall()
-    conn.close()
+    with db_session(DB_PATH) as conn:
+        rows = conn.execute(
+            '''SELECT p.metal, p.price_usd, p.price_cad, p.price_eur,
+                      p.change_usd, p.change_dollar, p.change_eur, p.change_percent, p.fetched_at
+               FROM prices p
+               INNER JOIN (
+                   SELECT metal, MAX(id) AS max_id
+                   FROM prices
+                   GROUP BY metal
+               ) latest ON p.id = latest.max_id'''
+        ).fetchall()
 
     failures, last_err = get_failure_status()
+    order_rank = {sym: idx for idx, sym in enumerate(METAL_ORDER)}
     prices = []
-    for r in rows:
+    for r in sorted(rows, key=lambda row: order_rank.get(row['metal'], 999)):
         d = dict(r)
         d['name'] = METAL_NAMES.get(d['metal'], d['metal'])
+        # Never expose fake EUR 0.00 from legacy/failed rows
+        if d.get('price_eur') is not None and d['price_eur'] <= 0:
+            d['price_eur'] = None
+            d['change_eur'] = None
         prices.append(d)
 
     return jsonify({
@@ -385,6 +562,7 @@ def api_prices():
         'failures': failures,
         'last_error': last_err,
     })
+
 
 @app.route('/api/prices/refresh', methods=['POST'])
 def api_prices_refresh():
@@ -394,19 +572,12 @@ def api_prices_refresh():
     failures, last_err = get_failure_status()
     return jsonify({'status': 'error', 'error': last_err, 'failures': failures}), 502
 
+
 # --- API: Chart data -------------------------------------------------------
-import yfinance as yf
-
-_chart_cache = {}           # "symbol:period" -> {'data': ..., 'time': float}
+_chart_cache = {}  # "symbol:period" -> {'data': ..., 'time': float}
 _chart_cache_lock = threading.Lock()
-CHART_CACHE_TTL = 900       # 15 minutes
+CHART_CACHE_TTL = 900  # 15 minutes
 
-CHART_PERIODS = {
-    '5d':  {'interval': '1h', 'label': '1 Week'},
-    '1mo': {'interval': '1h', 'label': '1 Month'},
-    '1y':  {'interval': '1d', 'label': '1 Year'},
-    '10y': {'interval': '1d', 'label': '10 Years'},
-}
 
 @app.route('/api/chart-data/<symbol>')
 def api_chart_data(symbol):
@@ -421,7 +592,6 @@ def api_chart_data(symbol):
     interval = pconf['interval']
     cache_key = f'{symbol}:{period}'
 
-    # Serve from cache if fresh
     with _chart_cache_lock:
         cached = _chart_cache.get(cache_key)
         if cached and time.time() - cached['time'] < CHART_CACHE_TTL:
@@ -429,30 +599,31 @@ def api_chart_data(symbol):
 
     try:
         tickers = [symbol, 'CADUSD=X', 'EURUSD=X']
-        data = yf.download(tickers, period=period, interval=interval,
-                           group_by='ticker', progress=False, threads=True,
-                           timeout=10)
+        with yfinance_lock:
+            data = yf.download(
+                tickers,
+                period=period,
+                interval=interval,
+                group_by='ticker',
+                progress=False,
+                threads=False,
+                timeout=10,
+            )
 
-        if data.empty:
+        if data is None or data.empty:
             raise ValueError('yfinance returned empty data')
 
-        # FX rates
-        fx_close = data['CADUSD=X']['Close'].dropna()
-        if fx_close.empty:
-            raise ValueError('No FX data')
-        usd_cad = 1.0 / float(fx_close.iloc[-1])
-
-        usd_eur = 0.0
-        try:
-            eur_close = data['EURUSD=X']['Close'].dropna()
-            if not eur_close.empty:
-                usd_eur = 1.0 / float(eur_close.iloc[-1])
-        except Exception:
-            pass
-
-        metal_col = data[symbol]['Close'].dropna()
-        if metal_col.empty:
+        metal_col = extract_close_series(data, symbol)
+        if metal_col is None or metal_col.empty:
             raise ValueError(f'No data for {symbol}')
+
+        cad_close = extract_close_series(data, 'CADUSD=X')
+        cad_rates = align_fx_rates(cad_close, metal_col.index)
+        if cad_rates is None:
+            raise ValueError('No FX data for CADUSD=X')
+
+        eur_close = extract_close_series(data, 'EURUSD=X')
+        eur_rates = align_fx_rates(eur_close, metal_col.index)
 
         if interval == '1h':
             labels = [t.strftime('%b %d %H:%M') for t in metal_col.index]
@@ -462,6 +633,17 @@ def api_chart_data(symbol):
             labels = [t.strftime('%b %d') for t in metal_col.index]
 
         raw_usd = [float(p) for p in metal_col]
+        prices_cad = [round(p * float(r), 2) for p, r in zip(raw_usd, cad_rates)]
+
+        if eur_rates is not None:
+            prices_eur = [round(p * float(r), 2) for p, r in zip(raw_usd, eur_rates)]
+        else:
+            fallback_eur = get_last_known_eur_rate(DB_PATH)
+            if fallback_eur is not None:
+                prices_eur = [round(p * fallback_eur, 2) for p in raw_usd]
+            else:
+                prices_eur = None
+
         result = {
             'symbol': symbol,
             'name': METAL_NAMES[symbol],
@@ -469,214 +651,126 @@ def api_chart_data(symbol):
             'period_label': pconf['label'],
             'labels': labels,
             'prices_usd': [round(p, 2) for p in raw_usd],
-            'prices_cad': [round(p * usd_cad, 2) for p in raw_usd],
-            'prices_eur': [round(p * usd_eur, 2) for p in raw_usd],
+            'prices_cad': prices_cad,
+            'prices_eur': prices_eur,
         }
 
         with _chart_cache_lock:
             _chart_cache[cache_key] = {'data': result, 'time': time.time()}
 
-        logger.info(f'Chart data fetched for {symbol} period={period} ({len(labels)} points)')
+        logger.info('Chart data fetched for %s period=%s (%s points)', symbol, period, len(labels))
         return jsonify(result)
 
     except Exception as e:
-        logger.error(f'Chart data fetch failed for {symbol} period={period}: {e}')
-        # Return stale cache if available
+        logger.error('Chart data fetch failed for %s period=%s: %s', symbol, period, e)
         with _chart_cache_lock:
             if cached:
                 return jsonify(cached['data'])
         return jsonify({'error': str(e)}), 502
 
+
 # --- API: Monitors ---------------------------------------------------------
 def _get_monitor_list():
-    """Return list of monitor dicts, or None if screeninfo unavailable."""
-    if get_monitors is None:
-        return None
-    try:
-        monitors = get_monitors()
-        return [{
-            'index': i,
-            'name': m.name or f'Monitor {i + 1}',
-            'width': m.width,
-            'height': m.height,
-            'x': m.x,
-            'y': m.y,
-        } for i, m in enumerate(monitors)]
-    except Exception as e:
-        logger.error(f'Monitor detection failed: {e}')
-        return None
+    """Return list of monitor dicts, or None if monitor detection is unavailable."""
+    return get_monitor_list()
+
+
+def resolve_display_position(monitor_idx):
+    """Return (x, y, width, height) for the selected monitor, never off-screen."""
+    return _resolve_monitor_position(monitor_idx, monitors=_get_monitor_list())
+
 
 @app.route('/api/monitors')
 def api_monitors():
     monitors = _get_monitor_list()
     if monitors is None:
-        return jsonify({'error': 'screeninfo not available'}), 500
+        return jsonify({'error': 'monitor detection not available'}), 500
     return jsonify(monitors)
 
-IDENTIFY_HTML = '''<!DOCTYPE html>
-<html><head><style>
-body { margin:0; background:#000; color:#fff; display:flex; flex-direction:column;
-       align-items:center; justify-content:center; height:100vh;
-       font-family:'Segoe UI',Arial,sans-serif; user-select:none; }
-.num { font-size:14rem; font-weight:700; line-height:1; }
-.label { font-size:2.5rem; font-weight:300; opacity:0.6; margin-top:0.5rem; }
-</style></head><body>
-<div class="num">{{ n }}</div>
-<div class="label">{{ name }}</div>
-<script>setTimeout(function(){ window.close(); }, 3000);</script>
-</body></html>'''
-
-@app.route('/display/identify')
-def display_identify():
-    n = request.args.get('n', '?')
-    name = request.args.get('name', '')
-    return render_template_string(IDENTIFY_HTML, n=n, name=name)
 
 @app.route('/api/monitors/identify', methods=['POST'])
 def api_monitors_identify():
     monitors = _get_monitor_list()
     if monitors is None:
-        return jsonify({'error': 'screeninfo not available'}), 500
+        return jsonify({'error': 'monitor detection not available'}), 500
 
-    port = config.get('flask_port', 5000)
-    for m in monitors:
-        url = f'http://localhost:{port}/display/identify?n={m["index"] + 1}&name={m["name"]}'
-        cmd = (
-            f'start "" chrome --app="{url}" --new-window'
-            f' --window-position={m["x"]},{m["y"]}'
-            f' --window-size={m["width"]},{m["height"]}'
-        )
-        subprocess.Popen(cmd, shell=True)
+    count = get_display_manager().identify_monitors(monitors=monitors)
+    return jsonify({'status': 'ok', 'count': count})
 
-    logger.info(f'Monitor identify launched for {len(monitors)} monitors')
-    return jsonify({'count': len(monitors)})
 
 # --- API: Settings ---------------------------------------------------------
 @app.route('/api/settings', methods=['GET'])
 def api_settings_get():
-    conn = get_db()
-    rows = conn.execute('SELECT key, value FROM settings').fetchall()
-    conn.close()
-    result = {r['key']: r['value'] for r in rows}
-    return jsonify(result)
+    with db_session(DB_PATH) as conn:
+        rows = conn.execute('SELECT key, value FROM settings').fetchall()
+    return jsonify({r['key']: r['value'] for r in rows})
+
 
 @app.route('/api/settings', methods=['POST'])
 def api_settings_update():
-    data = request.get_json(silent=True) or {}
-    if not data:
-        return jsonify({'error': 'no data'}), 400
+    data = request.get_json(silent=True)
+    validated, err = validate_settings_payload(data)
+    if err:
+        return jsonify({'error': err}), 400
 
-    conn = get_db()
-    db_keys = {'ticker_enabled', 'ticker_mode', 'update_interval',
-               'chart_metals', 'chart_frequency', 'chart_duration',
-               'currency', 'image_duration', 'media_muted',
-               'auto_launch_display',
-               'display_monitor'}
+    old_monitor = get_saved_monitor_index() if 'display_monitor' in validated else None
 
-    for key, value in data.items():
-        if key in db_keys:
+    with db_session(DB_PATH) as conn:
+        for key, value in validated.items():
             conn.execute(
                 'INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)',
-                (key, str(value))
+                (key, value),
             )
-    conn.commit()
-    conn.close()
+        conn.commit()
 
-    # Reschedule price fetcher if interval changed
-    if 'update_interval' in data:
+    if 'update_interval' in validated:
         start_scheduler()
 
-    logger.info(f'Settings updated: {list(data.keys())}')
+    if 'display_monitor' in validated:
+        new_monitor = int(validated['display_monitor'])
+        dm = get_display_manager()
+        if new_monitor != old_monitor:
+            dm.move_if_visible(monitor_idx=new_monitor)
+        dm._notify_state_change()
+
+    logger.info('Settings updated: %s', list(validated.keys()))
     return jsonify({'status': 'ok'})
 
-# --- API: Launch display ---------------------------------------------------
+
+# --- API: Launch / Show / Move display -------------------------------------
 @app.route('/api/launch-display', methods=['POST'])
 def api_launch_display():
-    port = config.get('flask_port', 5000)
+    raw_body = request.get_json(silent=True)
+    if raw_body is not None and not isinstance(raw_body, dict):
+        return jsonify({'error': 'invalid payload'}), 400
+    data = raw_body or {}
+    monitor_idx = None
+    if 'monitor' in data and data['monitor'] is not None:
+        try:
+            monitor_idx = int(_parse_int_setting(data['monitor'], 0, 32))
+            save_monitor_index(monitor_idx)
+        except ValueError as exc:
+            return jsonify({'error': f'invalid monitor: {exc}'}), 400
 
-    # Pressing the button is an explicit request for a window on the selected
-    # monitor, so any existing signage browser is closed and reopened. Reporting
-    # "ok" while silently leaving an old window where it was is what made a
-    # misplaced display look like a successful launch.
-    result, (x, y) = launch_saved_display(port, force=True)
-
+    dm = get_display_manager()
+    result, (x, y) = dm.show_on_monitor(monitor_idx=monitor_idx)
     if result == FAILED:
-        return jsonify({'error': 'failed to launch browser'}), 500
-    # The position is echoed back so a window opened into empty coordinate
-    # space is visible as a number in the admin panel rather than a mystery.
+        return jsonify({'error': 'failed to show or position display window'}), 500
+    if monitor_idx is not None:
+        dm._notify_state_change()
     return jsonify({'status': 'ok', 'result': result, 'x': x, 'y': y})
 
-
-def launch_saved_display(port, force=False):
-    """Launch the display using the monitor currently selected in settings."""
-
-    # Look up selected monitor's position
-    conn = get_db()
-    row = conn.execute("SELECT value FROM settings WHERE key = 'display_monitor'").fetchone()
-    conn.close()
-    try:
-        monitor_idx = int(row['value']) if row else 1
-    except (TypeError, ValueError):
-        monitor_idx = 1
-
-    offset_x, offset_y, width, height = resolve_display_position(monitor_idx)
-
-    result = launch_chrome_kiosk(
-        port,
-        offset_x,
-        offset_y,
-        profile_dir=BROWSER_PROFILE_DIR,
-        width=width,
-        height=height,
-        force=force,
-    )
-    return result, (offset_x, offset_y)
-
-
-def resolve_display_position(monitor_idx):
-    """Return (x, y, width, height) for the monitor to open the display on.
-
-    Never returns coordinates that fall outside every detected monitor. A
-    window placed in empty coordinate space still exists and still shows in the
-    taskbar, but is invisible on every physical screen and cannot be dragged
-    back — so an unverifiable position is always rejected in favour of one the
-    operator can actually see.
-    """
-    monitors = _get_monitor_list()
-
-    if not monitors:
-        # Detection is unavailable (screeninfo missing or failing). 0,0 is the
-        # only coordinate guaranteed to sit on a physical screen. The old
-        # 1920,0 guess assumed a 1920-wide primary with a second monitor to its
-        # right; on any other layout it opened the window into the void.
-        logger.warning(
-            'Monitor detection unavailable — opening the display at 0,0 on the '
-            'primary screen. Select the correct monitor in the admin panel.')
-        return 0, 0, None, None
-
-    if not 0 <= monitor_idx < len(monitors):
-        m = monitors[0]
-        logger.warning(
-            'Saved monitor index %s is out of range (%s monitor(s) detected) — '
-            'opening on monitor 1 at %s,%s instead',
-            monitor_idx, len(monitors), m['x'], m['y'])
-        return m['x'], m['y'], m['width'], m['height']
-
-    m = monitors[monitor_idx]
-    logger.info(
-        'Display target: monitor %s (%s) at %s,%s size %sx%s',
-        monitor_idx + 1, m['name'], m['x'], m['y'], m['width'], m['height'])
-    return m['x'], m['y'], m['width'], m['height']
 
 # --- API: Status & Control -------------------------------------------------
 _start_time = time.time()
 
 _playback = {
-    'state': 'playing',       # playing | paused | stopped
+    'state': 'playing',  # playing | paused | stopped
     'current_video': None,
     'skip_counter': 0,
 }
 _playback_lock = threading.Lock()
+
 
 @app.route('/api/status')
 def api_status():
@@ -686,12 +780,14 @@ def api_status():
     state['version'] = APP_VERSION
     return jsonify(state)
 
+
 @app.route('/api/control/play', methods=['POST'])
 def api_control_play():
     with _playback_lock:
         _playback['state'] = 'playing'
     logger.info('Playback: play')
     return jsonify({'state': 'playing'})
+
 
 @app.route('/api/control/pause', methods=['POST'])
 def api_control_pause():
@@ -701,8 +797,9 @@ def api_control_pause():
         else:
             _playback['state'] = 'paused'
         new_state = _playback['state']
-    logger.info(f'Playback: {new_state}')
+    logger.info('Playback: %s', new_state)
     return jsonify({'state': new_state})
+
 
 @app.route('/api/control/stop', methods=['POST'])
 def api_control_stop():
@@ -712,36 +809,47 @@ def api_control_stop():
     logger.info('Playback: stop')
     return jsonify({'state': 'stopped'})
 
+
 @app.route('/api/control/skip', methods=['POST'])
 def api_control_skip():
     with _playback_lock:
         _playback['skip_counter'] += 1
         _playback['state'] = 'playing'
         counter = _playback['skip_counter']
-    logger.info(f'Playback: skip ({counter})')
+    logger.info('Playback: skip (%s)', counter)
     return jsonify({'state': 'playing', 'skip_counter': counter})
+
 
 @app.route('/api/control/report', methods=['POST'])
 def api_control_report():
-    """Called by display page to report what it's currently showing."""
-    data = request.get_json(silent=True) or {}
-    with _playback_lock:
-        if data.get('current_video') is not None:
-            _playback['current_video'] = data['current_video']
+    """Called by display page to report what it's currently showing (or null to clear)."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'invalid payload'}), 400
+    if 'current_video' in data:
+        val = data['current_video']
+        if val is not None and (not isinstance(val, str) or len(val) > 255):
+            return jsonify({'error': 'invalid current_video'}), 400
+        with _playback_lock:
+            _playback['current_video'] = val
     return jsonify({'ok': True})
+
 
 # --- API: Logs -------------------------------------------------------------
 @app.route('/api/logs')
 def api_logs():
     if os.path.exists(LOG_PATH):
-        with open(LOG_PATH, 'r') as f:
+        with open(LOG_PATH, 'r', encoding='utf-8', errors='replace') as f:
             lines = f.readlines()
-        return jsonify([l.rstrip() for l in lines[-50:]])
+        return jsonify([line.rstrip() for line in lines[-50:]])
     return jsonify([])
+
 
 # --- Media file serving ----------------------------------------------------
 @app.route('/videos/<path:filename>')
 def serve_video(filename):
+    if validate_media_filename(filename) is None:
+        abort(404)
     return send_from_directory(
         VIDEOS_DIR,
         filename,
@@ -749,22 +857,26 @@ def serve_video(filename):
         max_age=0,
     )
 
+
 # ---------------------------------------------------------------------------
 # Scheduler
 # ---------------------------------------------------------------------------
 scheduler = BackgroundScheduler(daemon=True)
 
+
 def _scheduled_fetch():
     fetch_and_store(DB_PATH)
 
-def start_scheduler():
-    """Start the price-fetch scheduler using the interval from the settings table."""
-    conn = get_db()
-    row = conn.execute("SELECT value FROM settings WHERE key = 'update_interval'").fetchone()
-    conn.close()
-    interval = int(row['value']) if row else 1
 
-    # Remove any existing price job so we can re-add with new interval
+def start_scheduler():
+    """Start or reschedule the price-fetch scheduler using the settings table."""
+    with db_session(DB_PATH) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = 'update_interval'").fetchone()
+    try:
+        interval = max(1, min(60, int(row['value']))) if row else 1
+    except (TypeError, ValueError):
+        interval = 1
+
     if scheduler.get_job('price_fetch'):
         scheduler.remove_job('price_fetch')
 
@@ -777,12 +889,13 @@ def start_scheduler():
     )
     if not scheduler.running:
         scheduler.start()
-        atexit.register(scheduler.shutdown)
+        atexit.register(lambda: scheduler.running and scheduler.shutdown(wait=False))
 
-    logger.info(f'Price scheduler started (every {interval} min)')
+    logger.info('Price scheduler started (every %s min)', interval)
+
 
 # ---------------------------------------------------------------------------
-# Startup helpers
+# Startup & shutdown helpers
 # ---------------------------------------------------------------------------
 def is_port_in_use(port):
     """Check if a port is already bound by another process."""
@@ -794,6 +907,16 @@ def is_port_in_use(port):
         except (ConnectionRefusedError, OSError):
             return False
 
+
+def wait_for_server_ready(port, timeout=30.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if is_port_in_use(port):
+            return True
+        time.sleep(0.2)
+    return False
+
+
 def fetch_prices_on_startup():
     logger.info('Fetching initial prices in background')
     result = fetch_and_store(DB_PATH)
@@ -803,53 +926,119 @@ def fetch_prices_on_startup():
         logger.warning('Initial price fetch failed; scheduled retry will continue')
 
 
-def auto_launch_when_ready(port):
-    """Wait for Flask to bind, then launch the selected display once."""
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        if is_port_in_use(port):
-            break
-        time.sleep(0.5)
-    else:
-        logger.error('Display was not launched because the server never became ready')
-        return
+def _get_auto_launch_setting():
+    try:
+        with db_session(DB_PATH) as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'auto_launch_display'").fetchone()
+        return row is None or row['value'] != 'false'
+    except Exception:
+        return True
 
-    conn = get_db()
-    row = conn.execute(
-        "SELECT value FROM settings WHERE key = 'auto_launch_display'"
-    ).fetchone()
-    conn.close()
-    if row and row['value'] == 'true':
-        # Automatic start-up leaves a healthy browser alone; only the admin
-        # button forces a relaunch.
-        result, _position = launch_saved_display(port)
-        if result == LAUNCHED:
-            logger.info('Display launched automatically')
-        elif result == ALREADY_RUNNING:
-            logger.info('Display already running; left in place')
+
+def run_application(headless=False):
+    port = get_flask_port()
+
+    if is_port_in_use(port):
+        logger.error('Port %s is already in use; refusing to start', port)
+        sys.exit(0)
+
+    if os.name == 'nt':
+        enable_dpi_awareness()
+
+    init_db()
+    start_scheduler()
+    threading.Thread(target=fetch_prices_on_startup, name='initial-price-fetch', daemon=True).start()
+
+    server = create_server(app, host='0.0.0.0', port=port, threads=6)
+    server_thread = threading.Thread(target=server.run, name='waitress-server', daemon=True)
+    server_thread.start()
+
+    if not wait_for_server_ready(port, timeout=30.0):
+        logger.error('HTTP server failed to start on port %s', port)
+        server.close()
+        sys.exit(1)
+
+    logger.info('Starting Precious Metals Signage v%s on port %s', APP_VERSION, port)
+    print(f'Precious Metals Digital Signage v{APP_VERSION}')
+    print(f'  Admin:   http://localhost:{port}/admin')
+    print(f'  Display: http://localhost:{port}/display')
+
+    shutdown_event = threading.Event()
+    dm = get_display_manager()
+    tray_ref = [None]
+
+    def _shutdown_all():
+        if shutdown_event.is_set():
+            return
+        shutdown_event.set()
+        logger.info('Shutting down Precious Metals Signage')
+        dm.shutdown()
+        if tray_ref[0] is not None:
+            tray_ref[0].stop()
+        if scheduler.running:
+            try:
+                scheduler.shutdown(wait=False)
+            except Exception:
+                pass
+        try:
+            server.close()
+        except Exception:
+            pass
+
+    def _handle_signal(_signum, _frame):
+        _shutdown_all()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _handle_signal)
+        except Exception:
+            pass
+
+    def _tray_move_monitor(idx):
+        save_monitor_index(idx)
+        dm.show_on_monitor(monitor_idx=idx)
+
+    def _tray_toggle_display():
+        if dm.is_visible:
+            dm.hide()
         else:
-            logger.error('Automatic display launch failed')
+            dm.show_on_monitor()
+
+    tray = SignageTray(
+        port=port,
+        get_monitors_fn=_get_monitor_list,
+        get_active_monitor_fn=get_saved_monitor_index,
+        on_move_monitor_fn=_tray_move_monitor,
+        on_toggle_display_fn=_tray_toggle_display,
+        is_display_visible_fn=lambda: dm.is_visible,
+        on_identify_fn=lambda: dm.identify_monitors(),
+        on_quit_fn=_shutdown_all,
+    )
+    tray_ref[0] = tray
+    dm.set_on_state_change(tray.refresh_menu)
+
+    if not headless and os.name == 'nt':
+        tray.start()
+        auto_launch = _get_auto_launch_setting()
+        gui_ran = dm.run_gui_loop(auto_launch=auto_launch)
+        if gui_ran and not shutdown_event.is_set():
+            # GUI loop exited cleanly (e.g. tray Quit destroyed window)
+            _shutdown_all()
+            return
+
+    # Headless mode (Linux/dev, --headless flag, or WebView2 runtime fallback on Windows)
+    try:
+        while not shutdown_event.is_set() and server_thread.is_alive():
+            shutdown_event.wait(timeout=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _shutdown_all()
+
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 if __name__ == '__main__':
-    port = config.get('flask_port', 5000)
-
-    # Prevent duplicate launches
-    if is_port_in_use(port):
-        logger.error('Port %s is already in use; refusing to start', port)
-        sys.exit(0)
-
-    init_db()
-
-    start_scheduler()
-
-    threading.Thread(target=fetch_prices_on_startup, daemon=True).start()
-    threading.Thread(target=auto_launch_when_ready, args=(port,), daemon=True).start()
-
-    logger.info(f'Starting Precious Metals Signage on port {port}')
-    print('Precious Metals Digital Signage')
-    print(f'  Admin:   http://localhost:{port}/admin')
-    print(f'  Display: http://localhost:{port}/display')
-    serve(app, host='0.0.0.0', port=port, threads=6)
+    headless_flag = '--headless' in sys.argv[1:]
+    run_application(headless=headless_flag)
